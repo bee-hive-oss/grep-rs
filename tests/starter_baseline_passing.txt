@@ -1,0 +1,5 @@
+# Starter cases that must not regress. One name per line.
+01_version
+02_help
+03_unknown_option
+04_version_short

@@ -1,0 +1,4 @@
+# Official GNU tests that must not regress. One name per line.
+# Only tests that genuinely exercise the candidate and pass for the
+# right reason belong here. Weak or false stub passes are omitted on
+# purpose; add a name in the same PR that makes it pass honestly.

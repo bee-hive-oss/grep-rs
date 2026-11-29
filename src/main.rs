@@ -1,0 +1,1063 @@
+//! Faithful Rust port of GNU grep 3.12.
+//!
+//! `--exclude-from` is read once into one list and applied to every file
+//! operand. A second open of a FIFO or of stdin is what hangs GNU grep 3.12.
+
+use std::env;
+use std::fs::{self, File};
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process;
+
+fn program_name(args: &[String]) -> String {
+    args.first()
+        .map(|p| {
+            Path::new(p)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("grep")
+                .to_string()
+        })
+        .unwrap_or_else(|| "grep".to_string())
+}
+
+fn version_text() -> &'static str {
+    include_str!("version.txt")
+}
+
+fn help_text() -> &'static str {
+    include_str!("help.txt")
+}
+
+struct Cfg {
+    patterns: Vec<String>,
+    files: Vec<String>,
+    /// Globs from `--exclude` and `--exclude-from`, kept as separate strings.
+    excludes: Vec<String>,
+    fixed: bool,
+    extended: bool,
+    ignore_case: bool,
+    invert: bool,
+    count: bool,
+    line_number: bool,
+    recursive: bool,
+    follow: bool,
+    /// `Some(true)` is `-H`, `Some(false)` is `-h`, `None` is automatic.
+    filename: Option<bool>,
+    quiet: bool,
+    no_messages: bool,
+}
+
+struct Run {
+    matched: bool,
+    had_error: bool,
+}
+
+fn main() {
+    let args: Vec<String> = env::args().collect();
+    let code = dispatch(&args);
+    if code != 0 {
+        process::exit(code);
+    }
+}
+
+fn dispatch(args: &[String]) -> i32 {
+    let stdin = io::stdin();
+    let mut input = stdin.lock();
+    let stdout = io::stdout();
+    let mut output = stdout.lock();
+    let stderr = io::stderr();
+    let mut err = stderr.lock();
+    drive(args, &mut input, &mut output, &mut err)
+}
+
+fn drive(
+    args: &[String],
+    stdin: &mut dyn Read,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> i32 {
+    if args.iter().any(|a| a == "--help") {
+        let _ = stdout.write_all(help_text().as_bytes());
+        return 0;
+    }
+    if args.iter().any(|a| a == "--version" || a == "-V") {
+        let _ = stdout.write_all(version_text().as_bytes());
+        return 0;
+    }
+    let name = program_name(args);
+    let cfg = match parse_args(args, &name, stdin, stderr) {
+        Ok(cfg) => cfg,
+        Err(code) => return code,
+    };
+    let show_operands = match cfg.filename {
+        Some(v) => v,
+        None => cfg.files.len() >= 2,
+    };
+    let mut run = Run {
+        matched: false,
+        had_error: false,
+    };
+    let files = cfg.files.clone();
+    let mut job = Job {
+        cfg: &cfg,
+        name: &name,
+        stdin,
+        stdout,
+        stderr,
+        run: &mut run,
+    };
+    for file in &files {
+        if job.cfg.quiet && job.run.matched {
+            break;
+        }
+        visit(&mut job, Path::new(file), true, show_operands);
+    }
+    if run.had_error {
+        2
+    } else if run.matched {
+        0
+    } else {
+        1
+    }
+}
+
+fn parse_args(
+    args: &[String],
+    name: &str,
+    stdin: &mut dyn Read,
+    stderr: &mut dyn Write,
+) -> Result<Cfg, i32> {
+    let cfg = Cfg {
+        patterns: Vec::new(),
+        files: Vec::new(),
+        excludes: Vec::new(),
+        fixed: false,
+        extended: false,
+        ignore_case: false,
+        invert: false,
+        count: false,
+        line_number: false,
+        recursive: false,
+        follow: false,
+        filename: None,
+        quiet: false,
+        no_messages: false,
+    };
+    let mut ps = Parse {
+        args,
+        i: 1,
+        name,
+        cfg,
+        got_pattern: false,
+        options_done: false,
+    };
+    while ps.i < ps.args.len() {
+        let a = ps.args[ps.i].clone();
+        if !ps.options_done && a == "--" {
+            ps.options_done = true;
+            ps.i += 1;
+            continue;
+        }
+        if !ps.options_done && a.starts_with("--") {
+            parse_long(&a, &mut ps, stdin, stderr)?;
+        } else if !ps.options_done && a.starts_with('-') && a != "-" {
+            parse_short(&a, &mut ps, stderr)?;
+        } else if !ps.got_pattern {
+            push_patterns(&mut ps.cfg.patterns, &a);
+            ps.got_pattern = true;
+        } else {
+            ps.cfg.files.push(a);
+        }
+        ps.i += 1;
+    }
+    let Parse {
+        mut cfg,
+        got_pattern,
+        ..
+    } = ps;
+    if !got_pattern {
+        return Err(usage(name, stderr));
+    }
+    if cfg.files.is_empty() {
+        if cfg.recursive {
+            cfg.files.push(".".to_string());
+        } else {
+            cfg.files.push("-".to_string());
+        }
+    }
+    Ok(cfg)
+}
+
+struct Parse<'a> {
+    args: &'a [String],
+    i: usize,
+    name: &'a str,
+    cfg: Cfg,
+    got_pattern: bool,
+    options_done: bool,
+}
+
+fn parse_long(
+    a: &str,
+    ps: &mut Parse<'_>,
+    stdin: &mut dyn Read,
+    stderr: &mut dyn Write,
+) -> Result<(), i32> {
+    let (opt, inline) = match a.split_once('=') {
+        Some((opt, val)) => (opt, Some(val.to_string())),
+        None => (a, None),
+    };
+    match opt {
+        "--exclude-from" => {
+            let path = need_val(inline, ps, "exclude-from", stderr)?;
+            let lines = read_list_once(&path, ps.name, stdin, stderr, ps.cfg.no_messages)?;
+            ps.cfg.excludes.extend(lines);
+        }
+        "--exclude" => {
+            let pat = need_val(inline, ps, "exclude", stderr)?;
+            push_patterns(&mut ps.cfg.excludes, &pat);
+        }
+        "--regexp" => {
+            let pat = need_val(inline, ps, "regexp", stderr)?;
+            push_patterns(&mut ps.cfg.patterns, &pat);
+            ps.got_pattern = true;
+        }
+        "--fixed-strings" => {
+            ps.cfg.fixed = true;
+            ps.cfg.extended = false;
+        }
+        "--extended-regexp" => {
+            ps.cfg.extended = true;
+            ps.cfg.fixed = false;
+        }
+        "--basic-regexp" => {
+            ps.cfg.extended = false;
+            ps.cfg.fixed = false;
+        }
+        "--ignore-case" => ps.cfg.ignore_case = true,
+        "--no-ignore-case" => ps.cfg.ignore_case = false,
+        "--invert-match" => ps.cfg.invert = true,
+        "--count" => ps.cfg.count = true,
+        "--line-number" => ps.cfg.line_number = true,
+        "--with-filename" => ps.cfg.filename = Some(true),
+        "--no-filename" => ps.cfg.filename = Some(false),
+        "--recursive" => ps.cfg.recursive = true,
+        "--dereference-recursive" => {
+            ps.cfg.recursive = true;
+            ps.cfg.follow = true;
+        }
+        "--quiet" | "--silent" => ps.cfg.quiet = true,
+        "--no-messages" => ps.cfg.no_messages = true,
+        _ => return Err(bad_opt(ps.name, a, stderr)),
+    }
+    Ok(())
+}
+
+fn parse_short(a: &str, ps: &mut Parse<'_>, stderr: &mut dyn Write) -> Result<(), i32> {
+    let chars: Vec<char> = a[1..].chars().collect();
+    let mut k = 0;
+    while k < chars.len() {
+        match chars[k] {
+            'E' => {
+                ps.cfg.extended = true;
+                ps.cfg.fixed = false;
+            }
+            'F' => {
+                ps.cfg.fixed = true;
+                ps.cfg.extended = false;
+            }
+            'G' => {
+                ps.cfg.extended = false;
+                ps.cfg.fixed = false;
+            }
+            'i' => ps.cfg.ignore_case = true,
+            'v' => ps.cfg.invert = true,
+            'c' => ps.cfg.count = true,
+            'n' => ps.cfg.line_number = true,
+            'r' => ps.cfg.recursive = true,
+            'R' => {
+                ps.cfg.recursive = true;
+                ps.cfg.follow = true;
+            }
+            'H' => ps.cfg.filename = Some(true),
+            'h' => ps.cfg.filename = Some(false),
+            'q' => ps.cfg.quiet = true,
+            's' => ps.cfg.no_messages = true,
+            'e' => {
+                let pat = short_val(&chars, k, ps, "e", stderr)?;
+                push_patterns(&mut ps.cfg.patterns, &pat);
+                ps.got_pattern = true;
+                break;
+            }
+            other => {
+                return Err(bad_opt(ps.name, &format!("-{other}"), stderr));
+            }
+        }
+        k += 1;
+    }
+    Ok(())
+}
+
+fn short_val(
+    chars: &[char],
+    k: usize,
+    ps: &mut Parse<'_>,
+    opt: &str,
+    stderr: &mut dyn Write,
+) -> Result<String, i32> {
+    let rest: String = chars[k + 1..].iter().collect();
+    if rest.is_empty() {
+        need_val(None, ps, opt, stderr)
+    } else {
+        Ok(rest)
+    }
+}
+
+fn need_val(
+    inline: Option<String>,
+    ps: &mut Parse<'_>,
+    opt: &str,
+    stderr: &mut dyn Write,
+) -> Result<String, i32> {
+    if let Some(v) = inline {
+        return Ok(v);
+    }
+    if ps.i + 1 >= ps.args.len() {
+        let _ = writeln!(
+            stderr,
+            "{}: option requires an argument -- '{opt}'",
+            ps.name
+        );
+        let _ = usage(ps.name, stderr);
+        return Err(2);
+    }
+    ps.i += 1;
+    Ok(ps.args[ps.i].clone())
+}
+
+fn usage(name: &str, stderr: &mut dyn Write) -> i32 {
+    let _ = writeln!(stderr, "Usage: {name} [OPTION]... PATTERNS [FILE]...");
+    let _ = writeln!(stderr, "Try '{name} --help' for more information.");
+    2
+}
+
+fn bad_opt(name: &str, opt: &str, stderr: &mut dyn Write) -> i32 {
+    let _ = writeln!(stderr, "{name}: unrecognized option '{opt}'");
+    let _ = writeln!(stderr, "Try '{name} --help' for more information.");
+    2
+}
+
+/// Split a pattern or exclude string on newlines. A trailing newline does not
+/// add an extra empty field. An empty string is one empty field.
+fn push_patterns(dst: &mut Vec<String>, raw: &str) {
+    if raw.is_empty() {
+        dst.push(String::new());
+        return;
+    }
+    let mut s = raw;
+    if let Some(stripped) = s.strip_suffix('\n') {
+        s = stripped;
+    }
+    if s.is_empty() {
+        dst.push(String::new());
+        return;
+    }
+    for part in s.split('\n') {
+        dst.push(part.to_string());
+    }
+}
+
+/// Read every byte of `path` exactly once. `-` is stdin and is not reopened.
+fn read_list_once(
+    path: &str,
+    name: &str,
+    stdin: &mut dyn Read,
+    stderr: &mut dyn Write,
+    no_messages: bool,
+) -> Result<Vec<String>, i32> {
+    let mut buf = Vec::new();
+    let read = if path == "-" {
+        stdin.read_to_end(&mut buf)
+    } else {
+        match File::open(path) {
+            Ok(mut file) => file.read_to_end(&mut buf),
+            Err(err) => {
+                report_io(name, path, &err, no_messages, stderr);
+                return Err(2);
+            }
+        }
+    };
+    if let Err(err) = read {
+        report_io(name, path, &err, no_messages, stderr);
+        return Err(2);
+    }
+    let text = String::from_utf8_lossy(&buf);
+    Ok(lines_from(&text))
+}
+
+fn lines_from(text: &str) -> Vec<String> {
+    if text.is_empty() {
+        return Vec::new();
+    }
+    text.split_inclusive('\n')
+        .map(|line| line.strip_suffix('\n').unwrap_or(line).to_string())
+        .collect()
+}
+
+fn report_io(name: &str, path: &str, err: &io::Error, no_messages: bool, stderr: &mut dyn Write) {
+    if no_messages {
+        return;
+    }
+    let msg = match err.kind() {
+        io::ErrorKind::NotFound => "No such file or directory",
+        io::ErrorKind::IsADirectory => "Is a directory",
+        io::ErrorKind::PermissionDenied => "Permission denied",
+        _ => return report_io_owned(name, path, &err.to_string(), stderr),
+    };
+    let _ = writeln!(stderr, "{name}: {path}: {msg}");
+}
+
+fn report_io_owned(name: &str, path: &str, msg: &str, stderr: &mut dyn Write) {
+    let _ = writeln!(stderr, "{name}: {path}: {msg}");
+}
+
+struct Job<'a> {
+    cfg: &'a Cfg,
+    name: &'a str,
+    stdin: &'a mut dyn Read,
+    stdout: &'a mut dyn Write,
+    stderr: &'a mut dyn Write,
+    run: &'a mut Run,
+}
+
+fn visit(job: &mut Job<'_>, path: &Path, command_line: bool, show_name: bool) {
+    if job.cfg.quiet && job.run.matched {
+        return;
+    }
+    if path.as_os_str() == "-" {
+        let label = "(standard input)";
+        let stdin = &mut *job.stdin;
+        let result = search_reader(label, show_name, stdin, job.cfg, job.stdout, job.run);
+        if let Err(err) = result {
+            report_io(job.name, label, &err, job.cfg.no_messages, job.stderr);
+            job.run.had_error = true;
+        }
+        return;
+    }
+    let meta = if job.cfg.follow {
+        fs::metadata(path)
+    } else {
+        fs::symlink_metadata(path)
+    };
+    let meta = match meta {
+        Ok(m) => m,
+        Err(err) => {
+            let shown = path.display().to_string();
+            report_io(job.name, &shown, &err, job.cfg.no_messages, job.stderr);
+            job.run.had_error = true;
+            return;
+        }
+    };
+    if meta.is_dir() {
+        if !job.cfg.recursive {
+            if !job.cfg.no_messages {
+                let _ = writeln!(
+                    job.stderr,
+                    "{}: {}: Is a directory",
+                    job.name,
+                    path.display()
+                );
+            }
+            job.run.had_error = true;
+            return;
+        }
+        // `--exclude` matches files, not directories, matching GNU grep.
+        let entries = match fs::read_dir(path) {
+            Ok(rd) => rd,
+            Err(err) => {
+                let shown = path.display().to_string();
+                report_io(job.name, &shown, &err, job.cfg.no_messages, job.stderr);
+                job.run.had_error = true;
+                return;
+            }
+        };
+        let mut names: Vec<PathBuf> = Vec::new();
+        for ent in entries {
+            match ent {
+                Ok(ent) => names.push(ent.path()),
+                Err(err) => {
+                    let shown = path.display().to_string();
+                    report_io(job.name, &shown, &err, job.cfg.no_messages, job.stderr);
+                    job.run.had_error = true;
+                }
+            }
+        }
+        names.sort();
+        let child_show = job.cfg.filename.unwrap_or(true);
+        for child in names {
+            if job.cfg.quiet && job.run.matched {
+                return;
+            }
+            visit(job, &child, false, child_show);
+        }
+        return;
+    }
+    let shown = path.display().to_string();
+    if file_excluded(&shown, &job.cfg.excludes, command_line) {
+        return;
+    }
+    match File::open(path) {
+        Ok(file) => {
+            if let Err(err) = search_reader(&shown, show_name, file, job.cfg, job.stdout, job.run) {
+                report_io(job.name, &shown, &err, job.cfg.no_messages, job.stderr);
+                job.run.had_error = true;
+            }
+        }
+        Err(err) => {
+            report_io(job.name, &shown, &err, job.cfg.no_messages, job.stderr);
+            job.run.had_error = true;
+        }
+    }
+}
+
+fn search_reader<R: Read>(
+    name: &str,
+    show_name: bool,
+    reader: R,
+    cfg: &Cfg,
+    stdout: &mut dyn Write,
+    run: &mut Run,
+) -> io::Result<()> {
+    let mut reader = BufReader::new(reader);
+    let mut buf = Vec::new();
+    let mut lineno = 0u64;
+    let mut count = 0u64;
+    loop {
+        buf.clear();
+        let n = reader.read_until(b'\n', &mut buf)?;
+        if n == 0 {
+            break;
+        }
+        lineno += 1;
+        if buf.last() == Some(&b'\n') {
+            buf.pop();
+        }
+        if !line_selected(&buf, cfg) {
+            continue;
+        }
+        run.matched = true;
+        count += 1;
+        if cfg.quiet {
+            return Ok(());
+        }
+        if !cfg.count {
+            write_line(stdout, name, show_name, cfg.line_number, lineno, &buf)?;
+        }
+    }
+    if cfg.count && !cfg.quiet {
+        if show_name {
+            writeln!(stdout, "{name}:{count}")?;
+        } else {
+            writeln!(stdout, "{count}")?;
+        }
+    }
+    Ok(())
+}
+
+fn write_line(
+    stdout: &mut dyn Write,
+    name: &str,
+    show_name: bool,
+    line_number: bool,
+    lineno: u64,
+    buf: &[u8],
+) -> io::Result<()> {
+    if show_name {
+        write!(stdout, "{name}:")?;
+    }
+    if line_number {
+        write!(stdout, "{lineno}:")?;
+    }
+    stdout.write_all(buf)?;
+    stdout.write_all(b"\n")?;
+    Ok(())
+}
+
+fn line_selected(line: &[u8], cfg: &Cfg) -> bool {
+    let hit = cfg.patterns.iter().any(|pat| one_pattern(line, pat, cfg));
+    if cfg.invert { !hit } else { hit }
+}
+
+fn one_pattern(line: &[u8], pat: &str, cfg: &Cfg) -> bool {
+    if cfg.fixed {
+        return literal_contains(line, pat.as_bytes(), cfg.ignore_case);
+    }
+    if cfg.extended {
+        return split_alts(pat).iter().any(|alt| {
+            if is_literal(alt.as_bytes(), true) {
+                literal_contains(line, alt.as_bytes(), cfg.ignore_case)
+            } else {
+                regex_search(line, alt.as_bytes(), cfg.ignore_case, true)
+            }
+        });
+    }
+    if is_literal(pat.as_bytes(), false) {
+        literal_contains(line, pat.as_bytes(), cfg.ignore_case)
+    } else {
+        regex_search(line, pat.as_bytes(), cfg.ignore_case, false)
+    }
+}
+
+fn split_alts(pat: &str) -> Vec<&str> {
+    let bytes = pat.as_bytes();
+    let mut out = Vec::new();
+    let mut start = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'|' {
+            out.push(&pat[start..i]);
+            start = i + 1;
+        }
+        i += 1;
+    }
+    out.push(&pat[start..]);
+    out
+}
+
+fn is_literal(pat: &[u8], extended: bool) -> bool {
+    let mut i = 0;
+    while i < pat.len() {
+        match pat[i] {
+            b'.' | b'*' | b'[' | b'\\' | b'^' | b'$' => return false,
+            b'?' | b'+' | b'(' | b')' | b'{' | b'|' if extended => return false,
+            _ => {}
+        }
+        i += 1;
+    }
+    true
+}
+
+fn literal_contains(hay: &[u8], pat: &[u8], ignore_case: bool) -> bool {
+    if pat.is_empty() {
+        return true;
+    }
+    if pat.len() > hay.len() {
+        return false;
+    }
+    hay.windows(pat.len()).any(|window| {
+        if ignore_case {
+            window.eq_ignore_ascii_case(pat)
+        } else {
+            window == pat
+        }
+    })
+}
+
+fn regex_search(text: &[u8], pat: &[u8], ignore_case: bool, extended: bool) -> bool {
+    if pat.is_empty() {
+        return true;
+    }
+    if pat[0] == b'^' {
+        return regex_at(text, &pat[1..], ignore_case, extended);
+    }
+    for i in 0..=text.len() {
+        if regex_at(&text[i..], pat, ignore_case, extended) {
+            return true;
+        }
+    }
+    false
+}
+
+fn regex_at(text: &[u8], pat: &[u8], ignore_case: bool, extended: bool) -> bool {
+    if pat.is_empty() {
+        return true;
+    }
+    if pat[0] == b'$' && pat.len() == 1 {
+        return text.is_empty();
+    }
+    let (any, byte, atom_len) = atom_at(pat);
+    let rest = &pat[atom_len..];
+    let quant = rest.first().copied();
+    let starred = quant == Some(b'*') || (extended && quant == Some(b'?'));
+    if starred {
+        let after = &rest[1..];
+        if quant == Some(b'?') {
+            if regex_at(text, after, ignore_case, extended) {
+                return true;
+            }
+            return !text.is_empty()
+                && atom_eq(text[0], any, byte, ignore_case)
+                && regex_at(&text[1..], after, ignore_case, extended);
+        }
+        if regex_at(text, after, ignore_case, extended) {
+            return true;
+        }
+        let mut i = 0;
+        while i < text.len() && atom_eq(text[i], any, byte, ignore_case) {
+            i += 1;
+            if regex_at(&text[i..], after, ignore_case, extended) {
+                return true;
+            }
+        }
+        return false;
+    }
+    !text.is_empty()
+        && atom_eq(text[0], any, byte, ignore_case)
+        && regex_at(&text[1..], rest, ignore_case, extended)
+}
+
+fn atom_at(pat: &[u8]) -> (bool, u8, usize) {
+    if pat[0] == b'\\' && pat.len() >= 2 {
+        (false, pat[1], 2)
+    } else if pat[0] == b'.' {
+        (true, 0, 1)
+    } else {
+        (false, pat[0], 1)
+    }
+}
+
+fn atom_eq(byte: u8, any: bool, atom: u8, ignore_case: bool) -> bool {
+    if any {
+        return byte != b'\n';
+    }
+    if ignore_case {
+        byte.eq_ignore_ascii_case(&atom)
+    } else {
+        byte == atom
+    }
+}
+
+fn file_excluded(path: &str, patterns: &[String], command_line: bool) -> bool {
+    if patterns.is_empty() {
+        return false;
+    }
+    let path = trim_slashes(path);
+    if command_line {
+        suffixes(path).any(|suffix| {
+            patterns
+                .iter()
+                .any(|pat| glob_match(pat.as_bytes(), suffix.as_bytes()))
+        })
+    } else {
+        let base = basename(path);
+        patterns
+            .iter()
+            .any(|pat| glob_match(pat.as_bytes(), base.as_bytes()))
+    }
+}
+
+fn trim_slashes(path: &str) -> &str {
+    let trimmed = path.trim_end_matches('/');
+    if trimmed.is_empty() { "/" } else { trimmed }
+}
+
+fn basename(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
+}
+
+fn suffixes(path: &str) -> impl Iterator<Item = &str> {
+    let mut idx = Vec::new();
+    idx.push(0);
+    for (i, b) in path.bytes().enumerate() {
+        if b == b'/' && i + 1 < path.len() {
+            idx.push(i + 1);
+        }
+    }
+    idx.into_iter().map(|i| &path[i..])
+}
+
+fn glob_match(pat: &[u8], text: &[u8]) -> bool {
+    glob_rec(pat, text)
+}
+
+fn glob_rec(pat: &[u8], text: &[u8]) -> bool {
+    let mut pi = 0;
+    let mut ti = 0;
+    loop {
+        if pi >= pat.len() {
+            return ti == text.len();
+        }
+        if pat[pi] == b'*' {
+            while pi < pat.len() && pat[pi] == b'*' {
+                pi += 1;
+            }
+            if pi == pat.len() {
+                return true;
+            }
+            for k in ti..=text.len() {
+                if glob_rec(&pat[pi..], &text[k..]) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        if ti >= text.len() {
+            return false;
+        }
+        if pat[pi] == b'\\' && pi + 1 < pat.len() {
+            if text[ti] != pat[pi + 1] {
+                return false;
+            }
+            pi += 2;
+            ti += 1;
+            continue;
+        }
+        if pat[pi] == b'?' {
+            pi += 1;
+            ti += 1;
+            continue;
+        }
+        if pat[pi] == b'['
+            && let Some(end) = class_end(pat, pi)
+        {
+            if !class_matches(&pat[pi + 1..end], text[ti]) {
+                return false;
+            }
+            pi = end + 1;
+            ti += 1;
+            continue;
+        }
+        if pat[pi] != text[ti] {
+            return false;
+        }
+        pi += 1;
+        ti += 1;
+    }
+}
+
+fn class_end(pat: &[u8], open: usize) -> Option<usize> {
+    let mut i = open + 1;
+    if i < pat.len() && (pat[i] == b'!' || pat[i] == b'^') {
+        i += 1;
+    }
+    if i < pat.len() && pat[i] == b']' {
+        i += 1;
+    }
+    while i < pat.len() {
+        if pat[i] == b']' {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn class_matches(body: &[u8], byte: u8) -> bool {
+    let neg = body.first() == Some(&b'!') || body.first() == Some(&b'^');
+    let body = if neg { &body[1..] } else { body };
+    let mut matched = false;
+    let mut i = 0;
+    while i < body.len() {
+        if i + 2 < body.len() && body[i + 1] == b'-' {
+            if byte >= body[i] && byte <= body[i + 2] {
+                matched = true;
+                break;
+            }
+            i += 3;
+        } else {
+            if body[i] == byte {
+                matched = true;
+                break;
+            }
+            i += 1;
+        }
+    }
+    if neg { !matched } else { matched }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+    use std::process::Command;
+    use std::thread;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn version_matches_grep_3_12() {
+        let text = version_text();
+        assert!(text.contains("grep (GNU grep) 3.12"));
+        assert!(text.contains("Mike Haertel"));
+    }
+
+    #[test]
+    fn help_lists_expected_flags_and_bug_address() {
+        let body = help_text();
+        assert!(body.contains("--extended-regexp"));
+        assert!(body.contains("bug-grep@gnu.org"));
+    }
+
+    fn run_grep(args: &[&str], stdin: &[u8]) -> (i32, String, String) {
+        let owned: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
+        let mut input = Cursor::new(stdin);
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = drive(&owned, &mut input, &mut out, &mut err);
+        (
+            code,
+            String::from_utf8_lossy(&out).into_owned(),
+            String::from_utf8_lossy(&err).into_owned(),
+        )
+    }
+
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new(label: &str) -> Self {
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let path = env::temp_dir().join(format!("grep-rs-{label}-{}-{nanos}", process::id()));
+            fs::create_dir_all(&path).unwrap();
+            Scratch(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn unknown_option_mentions_help() {
+        let (code, _out, err) = run_grep(&["grep", "--definitely-not-a-real-flag"], b"");
+        assert_eq!(code, 2);
+        assert!(err.contains("--help"), "{err}");
+    }
+
+    #[test]
+    fn basic_search_matches_starter_cases() {
+        let (code, out, _) = run_grep(&["grep", "foo"], b"foo\nbar\n");
+        assert_eq!((code, out.as_str()), (0, "foo\n"));
+        let (code, out, _) = run_grep(&["grep", "zzz"], b"foo\n");
+        assert_eq!((code, out.as_str()), (1, ""));
+        let (code, out, _) = run_grep(&["grep", "-i", "FOO"], b"foo\n");
+        assert_eq!((code, out.as_str()), (0, "foo\n"));
+        let (code, out, _) = run_grep(&["grep", "-c", "a"], b"a\nb\na\n");
+        assert_eq!((code, out.as_str()), (0, "2\n"));
+        let (code, out, _) = run_grep(&["grep", "-v", "b"], b"a\nb\nc\n");
+        assert_eq!((code, out.as_str()), (0, "a\nc\n"));
+        let (code, out, _) = run_grep(&["grep", "-n", "b"], b"a\nb\n");
+        assert_eq!((code, out.as_str()), (0, "2:b\n"));
+        let (code, out, _) = run_grep(&["grep", "-F", "a.c"], b"a.c\nabc\n");
+        assert_eq!((code, out.as_str()), (0, "a.c\n"));
+        let (code, out, _) = run_grep(&["grep", "-E", "foo|bar"], b"bar\n");
+        assert_eq!((code, out.as_str()), (0, "bar\n"));
+    }
+
+    #[test]
+    fn exclude_from_stdin_skips_command_line_file() {
+        let dir = Scratch::new("stdin-excl");
+        let skip = dir.path().join("skip-me");
+        let other = dir.path().join("other");
+        fs::write(&skip, "skip-me\n").unwrap();
+        fs::write(&other, "skip-me\n").unwrap();
+        let skip_s = skip.display().to_string();
+        let other_s = other.display().to_string();
+        let (code, out, err) = run_grep(
+            &[
+                "grep",
+                "--exclude-from=-",
+                "-r",
+                "skip-me",
+                &skip_s,
+                &other_s,
+            ],
+            b"skip-me\n",
+        );
+        assert!(err.is_empty(), "{err}");
+        assert_eq!(code, 0, "{out}");
+        assert!(!out.contains(&skip_s), "{out}");
+        assert!(out.contains(&other_s), "{out}");
+        assert!(out.contains("skip-me"), "{out}");
+    }
+
+    #[test]
+    fn exclude_from_stdin_glob_skips_txt_operand() {
+        let dir = Scratch::new("glob-excl");
+        let txt = dir.path().join("a.txt");
+        let log = dir.path().join("b.log");
+        fs::write(&txt, "needle\n").unwrap();
+        fs::write(&log, "needle\n").unwrap();
+        let txt_s = txt.display().to_string();
+        let log_s = log.display().to_string();
+        let (code, out, err) = run_grep(
+            &["grep", "-e", "needle", "--exclude-from=-", &txt_s, &log_s],
+            b"*.txt\n",
+        );
+        assert!(err.is_empty(), "{err}");
+        assert_eq!(code, 0, "{out}");
+        assert!(!out.contains(&txt_s), "{out}");
+        assert!(out.contains(&log_s), "{out}");
+    }
+
+    #[test]
+    fn exclude_from_fifo_is_read_once_and_returns() {
+        let dir = Scratch::new("fifo");
+        let fifo = dir.path().join("patterns.fifo");
+        let skip = dir.path().join("skip-me");
+        let other = dir.path().join("other");
+        fs::write(&skip, "skip-me\n").unwrap();
+        fs::write(&other, "skip-me\n").unwrap();
+        assert!(
+            Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let fifo_w = fifo.clone();
+        let writer = thread::spawn(move || {
+            fs::write(&fifo_w, b"skip-me\n").unwrap();
+        });
+        let fifo_s = fifo.display().to_string();
+        let skip_s = skip.display().to_string();
+        let other_s = other.display().to_string();
+        let (code, out, err) = run_grep(
+            &[
+                "grep",
+                &format!("--exclude-from={fifo_s}"),
+                "-r",
+                "skip-me",
+                &skip_s,
+                &other_s,
+            ],
+            b"",
+        );
+        writer.join().expect("fifo writer");
+        assert!(err.is_empty(), "{err}");
+        assert_eq!(code, 0, "{out}");
+        assert!(!out.contains(&skip_s), "{out}");
+        assert!(out.contains(&other_s), "{out}");
+    }
+
+    #[test]
+    fn exclude_globs_match_suffix_and_base() {
+        assert!(glob_match(b"skip-me", b"skip-me"));
+        assert!(!glob_match(b"skip-me", b"skip-me-more"));
+        assert!(glob_match(b"*.txt", b"a.txt"));
+        assert!(!glob_match(b"*.txt", b"a.log"));
+        assert!(glob_match(b"a.tx?", b"a.txt"));
+        assert!(glob_match(b"*", b"anything"));
+        assert!(file_excluded("dir/a.txt", &["*.txt".to_string()], true));
+        assert!(file_excluded("dir/skip-me", &["skip-me".to_string()], true));
+        assert!(!file_excluded("dir/other", &["skip-me".to_string()], true));
+        assert!(file_excluded("tree/a.txt", &["*.txt".to_string()], false));
+        assert!(!file_excluded(
+            "tree/skip-me/inside.txt",
+            &["skip-me".to_string()],
+            false
+        ));
+    }
+}

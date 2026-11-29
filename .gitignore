@@ -1,0 +1,12 @@
+target/
+__pycache__/
+*.pyc
+*.bak
+
+# Official suite / harness leftovers
+work/
+_tmp/
+testsuite.dir/
+testsuite.log
+sed.out
+*.log

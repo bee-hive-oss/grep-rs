@@ -1,0 +1,8 @@
+{
+  "args": [
+    "zzz"
+  ],
+  "stdin": "foo\n",
+  "expect_exit": 1,
+  "expect_stdout": ""
+}

@@ -1,0 +1,10 @@
+{
+  "args": [
+    "--help"
+  ],
+  "expect_exit": 0,
+  "stdout_contains": [
+    "--extended-regexp",
+    "bug-grep@gnu.org"
+  ]
+}

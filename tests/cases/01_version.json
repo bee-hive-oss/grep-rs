@@ -1,0 +1,10 @@
+{
+  "args": [
+    "--version"
+  ],
+  "expect_exit": 0,
+  "stdout_contains": [
+    "grep (GNU grep) 3.12",
+    "Mike Haertel"
+  ]
+}

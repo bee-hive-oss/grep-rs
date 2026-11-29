@@ -1,0 +1,9 @@
+{
+  "args": [
+    "-i",
+    "FOO"
+  ],
+  "stdin": "foo\n",
+  "expect_exit": 0,
+  "expect_stdout": "foo\n"
+}

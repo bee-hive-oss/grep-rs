@@ -1,0 +1,9 @@
+{
+  "args": [
+    "--definitely-not-a-real-flag"
+  ],
+  "expect_exit": 2,
+  "expect_stderr_contains": [
+    "--help"
+  ]
+}
