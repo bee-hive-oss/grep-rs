@@ -30,6 +30,8 @@ fn help_text() -> &'static str {
 }
 
 struct Cfg {
+    /// Each pattern is matched on its own. Joining `-f` patterns into one
+    /// alternation is quadratic in the pattern count (GNU grep bug 82134).
     patterns: Vec<String>,
     files: Vec<String>,
     /// Globs from `--exclude` and `--exclude-from`, kept as separate strings.
@@ -162,7 +164,7 @@ fn parse_args(
         if !ps.options_done && a.starts_with("--") {
             parse_long(&a, &mut ps, stdin, stderr)?;
         } else if !ps.options_done && a.starts_with('-') && a != "-" {
-            parse_short(&a, &mut ps, stderr)?;
+            parse_short(&a, &mut ps, stdin, stderr)?;
         } else if !ps.got_pattern {
             push_patterns(&mut ps.cfg.patterns, &a);
             ps.got_pattern = true;
@@ -223,6 +225,12 @@ fn parse_long(
             push_patterns(&mut ps.cfg.patterns, &pat);
             ps.got_pattern = true;
         }
+        "--file" => {
+            let path = need_val(inline, ps, "file", stderr)?;
+            let lines = read_list_once(&path, ps.name, stdin, stderr, ps.cfg.no_messages)?;
+            ps.cfg.patterns.extend(lines);
+            ps.got_pattern = true;
+        }
         "--fixed-strings" => {
             ps.cfg.fixed = true;
             ps.cfg.extended = false;
@@ -254,7 +262,12 @@ fn parse_long(
     Ok(())
 }
 
-fn parse_short(a: &str, ps: &mut Parse<'_>, stderr: &mut dyn Write) -> Result<(), i32> {
+fn parse_short(
+    a: &str,
+    ps: &mut Parse<'_>,
+    stdin: &mut dyn Read,
+    stderr: &mut dyn Write,
+) -> Result<(), i32> {
     let chars: Vec<char> = a[1..].chars().collect();
     let mut k = 0;
     while k < chars.len() {
@@ -287,6 +300,13 @@ fn parse_short(a: &str, ps: &mut Parse<'_>, stderr: &mut dyn Write) -> Result<()
             'e' => {
                 let pat = short_val(&chars, k, ps, "e", stderr)?;
                 push_patterns(&mut ps.cfg.patterns, &pat);
+                ps.got_pattern = true;
+                break;
+            }
+            'f' => {
+                let path = short_val(&chars, k, ps, "f", stderr)?;
+                let lines = read_list_once(&path, ps.name, stdin, stderr, ps.cfg.no_messages)?;
+                ps.cfg.patterns.extend(lines);
                 ps.got_pattern = true;
                 break;
             }
@@ -1059,5 +1079,44 @@ mod tests {
             &["skip-me".to_string()],
             false
         ));
+    }
+
+    fn vm_rss_kib() -> u64 {
+        let status = fs::read_to_string("/proc/self/status").unwrap();
+        for line in status.lines() {
+            if let Some(rest) = line.strip_prefix("VmRSS:") {
+                return rest.split_whitespace().next().unwrap().parse().unwrap();
+            }
+        }
+        panic!("VmRSS missing from /proc/self/status");
+    }
+
+    #[test]
+    fn file_patterns_stay_separate_and_under_200_mib() {
+        let dir = Scratch::new("many-f");
+        let pats = dir.path().join("pats");
+        let hay = dir.path().join("hay");
+        let mut body = String::new();
+        for i in 0..20_000 {
+            body.push_str(&format!("tok{i:05}\n"));
+        }
+        let stored = lines_from(&body);
+        assert_eq!(stored.len(), 20_000);
+        let bytes: usize = stored.iter().map(|pat| pat.len()).sum();
+        assert!(bytes < 400_000, "{bytes}");
+        assert!(stored.iter().all(|pat| !pat.contains('|')));
+        fs::write(&pats, &body).unwrap();
+        fs::write(&hay, "tok00042\nnope\n").unwrap();
+        let pat_s = pats.display().to_string();
+        let hay_s = hay.display().to_string();
+        let (code, out, err) = run_grep(&["grep", "-f", &pat_s, &hay_s], b"");
+        assert!(err.is_empty(), "{err}");
+        assert_eq!(code, 0, "{out}");
+        assert_eq!(out, "tok00042\n");
+        let (code, out, err) = run_grep(&["grep", "--file", &pat_s, &hay_s], b"");
+        assert!(err.is_empty(), "{err}");
+        assert_eq!((code, out.as_str()), (0, "tok00042\n"));
+        let rss = vm_rss_kib();
+        assert!(rss < 200 * 1024, "rss {rss} KiB");
     }
 }
