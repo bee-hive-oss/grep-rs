@@ -1,0 +1,96 @@
+name: CI
+
+# One shared workflow for every port whose repo-index.toml says [publish] github_tests = true
+# and declares [github_ci]. It runs on the forgejo/pr-<N> copies of Forgejo PR heads. It builds the
+# repo's own Containerfile and runs the declared [tests] command inside it, with no network, the
+# same way it runs on Levo. It never gates anything: results are only information.
+
+on:
+  push:
+    branches: ["forgejo/pr-*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      HEAD_SHA: ${{ github.sha }}
+    steps:
+      - name: Check out the tested commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Read repo-index.toml
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$HEAD_SHA"
+          python3 - <<'PY' >> "$GITHUB_ENV"
+          import re, sys, tomllib
+          with open("repo-index.toml", "rb") as f:
+              idx = tomllib.load(f)
+          tests = idx.get("tests") or {}
+          cmd = tests.get("command", "./check.sh") if isinstance(tests, dict) else None
+          if not isinstance(cmd, str) or not re.fullmatch(r"\./check\.sh(?: --[a-z][a-z0-9-]*)*", cmd):
+              sys.exit("repo-index.toml [tests] command must be ./check.sh with plain --flags")
+          ci = idx.get("github_ci") or {}
+          ref = ci.get("reference") if isinstance(ci, dict) else None
+          if not isinstance(ref, str) or not re.fullmatch(r"/usr/local/bin/[A-Za-z0-9._+-]+", ref):
+              sys.exit("repo-index.toml [github_ci] reference must be /usr/local/bin/<name>")
+          print(f"CHECK_CMD={cmd}")
+          print(f"REFERENCE={ref}")
+          PY
+
+      - name: Build the check image from Containerfile
+        run: |
+          set -euo pipefail
+          mkdir -p ci-out
+          docker build -t port-check -f Containerfile . 2>&1 | tee ci-out/image-build.log
+
+      - name: Run the declared test command
+        run: |
+          set -euo pipefail
+          echo "public test command: $CHECK_CMD"
+          started=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          rc=0
+          # Not root: the same user rights as the rootless run on Levo (GNU suites skip or fail some
+          # permission tests under root, which would change the counts).
+          docker run --rm --network=none --user "$(id -u):$(id -g)" -e HOME=/tmp -v "$PWD:/work:ro" -w /work port-check \
+            sh -c 'rm -rf /tmp/src && cp -a /work /tmp/src && cd /tmp/src && PATH=/usr/local/cargo/bin:$PATH CARGO_HOME=/tmp/cargo-home exec '"$CHECK_CMD" \
+            2>&1 | tee ci-out/check.log || rc=$?
+          docker run --rm --network=none --user "$(id -u):$(id -g)" -e HOME=/tmp port-check sh -c \
+            'PATH=/usr/local/cargo/bin:$PATH; cargo --version; cargo clippy --version; "$0" --version | head -n 1' \
+            "$REFERENCE" > ci-out/tools.txt
+          python3 - "$rc" "$started" <<'PY'
+          import json, os, sys, datetime
+          json.dump({
+              "schema": 1,
+              "repository": os.environ["GITHUB_REPOSITORY"],
+              "event": os.environ["GITHUB_EVENT_NAME"],
+              "head_sha": os.environ["HEAD_SHA"],
+              "run_id": int(os.environ["GITHUB_RUN_ID"]),
+              "run_attempt": int(os.environ["GITHUB_RUN_ATTEMPT"]),
+              "command": os.environ["CHECK_CMD"],
+              "exit_code": int(sys.argv[1]),
+              "started": sys.argv[2],
+              "finished": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+          }, open("ci-out/result.json", "w"), indent=2)
+          PY
+          exit "$rc"
+
+      - name: Upload logs and result
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ci-result
+          path: ci-out/
+          if-no-files-found: error
+          retention-days: 14
