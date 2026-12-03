@@ -48,6 +48,12 @@ struct Cfg {
     filename: Option<bool>,
     quiet: bool,
     no_messages: bool,
+    /// `-l` / `--files-with-matches`. The later of `-l` and `-L` wins.
+    files_with_matches: bool,
+    /// `-L` / `--files-without-match`.
+    files_without_match: bool,
+    /// `-Z` / `--null`. A NUL follows each file name instead of the usual separator.
+    null_names: bool,
 }
 
 struct Run {
@@ -145,6 +151,9 @@ fn parse_args(
         filename: None,
         quiet: false,
         no_messages: false,
+        files_with_matches: false,
+        files_without_match: false,
+        null_names: false,
     };
     let mut ps = Parse {
         args,
@@ -257,6 +266,15 @@ fn parse_long(
         }
         "--quiet" | "--silent" => ps.cfg.quiet = true,
         "--no-messages" => ps.cfg.no_messages = true,
+        "--files-with-matches" => {
+            ps.cfg.files_with_matches = true;
+            ps.cfg.files_without_match = false;
+        }
+        "--files-without-match" => {
+            ps.cfg.files_without_match = true;
+            ps.cfg.files_with_matches = false;
+        }
+        "--null" => ps.cfg.null_names = true,
         _ => return Err(bad_opt(ps.name, a, stderr)),
     }
     Ok(())
@@ -297,6 +315,15 @@ fn parse_short(
             'h' => ps.cfg.filename = Some(false),
             'q' => ps.cfg.quiet = true,
             's' => ps.cfg.no_messages = true,
+            'l' => {
+                ps.cfg.files_with_matches = true;
+                ps.cfg.files_without_match = false;
+            }
+            'L' => {
+                ps.cfg.files_without_match = true;
+                ps.cfg.files_with_matches = false;
+            }
+            'Z' => ps.cfg.null_names = true,
             'e' => {
                 let pat = short_val(&chars, k, ps, "e", stderr)?;
                 push_patterns(&mut ps.cfg.patterns, &pat);
@@ -553,6 +580,7 @@ fn search_reader<R: Read>(
     let mut buf = Vec::new();
     let mut lineno = 0u64;
     let mut count = 0u64;
+    let mut file_matched = false;
     loop {
         buf.clear();
         let n = reader.read_until(b'\n', &mut buf)?;
@@ -567,22 +595,67 @@ fn search_reader<R: Read>(
             continue;
         }
         run.matched = true;
+        file_matched = true;
         count += 1;
         if cfg.quiet {
             return Ok(());
         }
+        if cfg.files_with_matches {
+            write_filename(stdout, name, cfg.null_names)?;
+            return Ok(());
+        }
+        if cfg.files_without_match {
+            return Ok(());
+        }
         if !cfg.count {
-            write_line(stdout, name, show_name, cfg.line_number, lineno, &buf)?;
+            write_line(
+                stdout,
+                name,
+                show_name,
+                cfg.line_number,
+                lineno,
+                &buf,
+                cfg.null_names,
+            )?;
         }
     }
-    if cfg.count && !cfg.quiet {
+    if cfg.quiet {
+        return Ok(());
+    }
+    if cfg.files_without_match && !file_matched {
+        write_filename(stdout, name, cfg.null_names)?;
+        return Ok(());
+    }
+    if cfg.files_with_matches {
+        return Ok(());
+    }
+    if cfg.count {
         if show_name {
-            writeln!(stdout, "{name}:{count}")?;
+            write_name_prefix(stdout, name, cfg.null_names)?;
+            writeln!(stdout, "{count}")?;
         } else {
             writeln!(stdout, "{count}")?;
         }
     }
     Ok(())
+}
+
+fn write_filename(stdout: &mut dyn Write, name: &str, null_names: bool) -> io::Result<()> {
+    write!(stdout, "{name}")?;
+    if null_names {
+        stdout.write_all(&[0])
+    } else {
+        stdout.write_all(b"\n")
+    }
+}
+
+fn write_name_prefix(stdout: &mut dyn Write, name: &str, null_names: bool) -> io::Result<()> {
+    write!(stdout, "{name}")?;
+    if null_names {
+        stdout.write_all(&[0])
+    } else {
+        write!(stdout, ":")
+    }
 }
 
 fn write_line(
@@ -592,9 +665,10 @@ fn write_line(
     line_number: bool,
     lineno: u64,
     buf: &[u8],
+    null_names: bool,
 ) -> io::Result<()> {
     if show_name {
-        write!(stdout, "{name}:")?;
+        write_name_prefix(stdout, name, null_names)?;
     }
     if line_number {
         write!(stdout, "{lineno}:")?;
@@ -1118,5 +1192,89 @@ mod tests {
         assert_eq!((code, out.as_str()), (0, "tok00042\n"));
         let rss = vm_rss_kib();
         assert!(rss < 200 * 1024, "rss {rss} KiB");
+    }
+
+    #[test]
+    fn files_with_and_without_match_follow_gnu() {
+        let (code, out, err) = run_grep(&["grep", "-l", "foo"], b"foo\nbar\n");
+        assert_eq!((code, out.as_str(), err.as_str()), (0, "(standard input)\n", ""));
+
+        let (code, out, err) = run_grep(&["grep", "-L", "foo"], b"foo\nbar\n");
+        assert_eq!((code, out.as_str(), err.as_str()), (0, "", ""));
+
+        let (code, out, err) = run_grep(&["grep", "-L", "zzz"], b"foo\nbar\n");
+        assert_eq!((code, out.as_str(), err.as_str()), (1, "(standard input)\n", ""));
+
+        let (code, out, err) = run_grep(&["grep", "-l", "zzz"], b"foo\nbar\n");
+        assert_eq!((code, out.as_str(), err.as_str()), (1, "", ""));
+
+        let (code, out, err) = run_grep(&["grep", "-lc", "foo"], b"foo\nbar\n");
+        assert_eq!((code, out.as_str(), err.as_str()), (0, "(standard input)\n", ""));
+
+        let (code, out, err) = run_grep(&["grep", "-lq", "foo"], b"foo\nbar\n");
+        assert_eq!((code, out.as_str(), err.as_str()), (0, "", ""));
+
+        let (code, out, err) = run_grep(&["grep", "-lZ", "foo"], b"foo\nbar\n");
+        assert_eq!((code, out.as_str(), err.as_str()), (0, "(standard input)\0", ""));
+
+        let (code, out, err) = run_grep(&["grep", "--files-with-matches", "foo"], b"foo\nbar\n");
+        assert_eq!((code, out.as_str(), err.as_str()), (0, "(standard input)\n", ""));
+
+        let (code, out, err) = run_grep(&["grep", "--files-without-match", "foo"], b"foo\nbar\n");
+        assert_eq!((code, out.as_str(), err.as_str()), (0, "", ""));
+
+        let (code, out, err) = run_grep(&["grep", "--null", "-l", "foo"], b"foo\n");
+        assert_eq!((code, out.as_str(), err.as_str()), (0, "(standard input)\0", ""));
+
+        let (code, out, err) = run_grep(&["grep", "-Ll", "foo"], b"foo\n");
+        assert_eq!((code, out.as_str(), err.as_str()), (0, "(standard input)\n", ""));
+
+        let (code, out, err) = run_grep(&["grep", "-lL", "foo"], b"foo\n");
+        assert_eq!((code, out.as_str(), err.as_str()), (0, "", ""));
+
+        let (code, out, err) = run_grep(&["grep", "-L", "foo"], b"");
+        assert_eq!((code, out.as_str(), err.as_str()), (1, "(standard input)\n", ""));
+
+        let (code, out, err) = run_grep(&["grep", "-l", "foo"], b"");
+        assert_eq!((code, out.as_str(), err.as_str()), (1, "", ""));
+
+        let dir = Scratch::new("files-lL");
+        let a = dir.path().join("a.txt");
+        let b = dir.path().join("b.txt");
+        fs::write(&a, "foo\n").unwrap();
+        fs::write(&b, "bar\n").unwrap();
+        let a_s = a.display().to_string();
+        let b_s = b.display().to_string();
+
+        let (code, out, err) = run_grep(&["grep", "-l", "foo", &a_s, &b_s], b"");
+        assert_eq!(code, 0);
+        assert_eq!(out, format!("{a_s}\n"));
+        assert_eq!(err, "");
+
+        let (code, out, err) = run_grep(&["grep", "-L", "foo", &a_s, &b_s], b"");
+        assert_eq!(code, 0);
+        assert_eq!(out, format!("{b_s}\n"));
+        assert_eq!(err, "");
+
+        let (code, out, err) = run_grep(&["grep", "-lh", "foo", &a_s], b"");
+        assert_eq!(code, 0);
+        assert_eq!(out, format!("{a_s}\n"));
+        assert_eq!(err, "");
+
+        let (code, out, err) = run_grep(&["grep", "-lZ", "foo", &a_s, &b_s], b"");
+        assert_eq!(code, 0);
+        assert_eq!(out, format!("{a_s}\0"));
+        assert_eq!(err, "");
+
+        let (code, out, err) = run_grep(&["grep", "-LZ", "foo", &a_s, &b_s], b"");
+        assert_eq!(code, 0);
+        assert_eq!(out, format!("{b_s}\0"));
+        assert_eq!(err, "");
+
+        let missing = dir.path().join("missing.txt").display().to_string();
+        let (code, out, err) = run_grep(&["grep", "-L", "foo", &missing], b"");
+        assert_eq!(code, 2);
+        assert_eq!(out, "");
+        assert_eq!(err, format!("grep: {missing}: No such file or directory\n"));
     }
 }
