@@ -8,3 +8,11 @@ auto = true                       # automatic SCOREBOARD.md rows
 
 [tests]
 command = "./check.sh"            # the public test command, run on GitHub and on Levo
+
+[github_ci]
+reference = "/usr/local/bin/grep"
+tool = "grep (GNU grep) 3.12"
+
+[github_ci.counts]
+GNU_SELFCHECK = { total = 128, min = 58 }
+GNU_TESTSUITE = { total = 128, min = 0 }
