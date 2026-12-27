@@ -2134,6 +2134,72 @@ mod tests {
         assert!(hit(r"a\{2\}", false, "aa"));
     }
 
+    fn row(pat: &str, ext: bool, ignore: bool, text: &str, hits: &[bool]) {
+        let re = compile(pat.as_bytes(), ext).expect(pat);
+        let lines: Vec<&str> = text.split('\n').collect();
+        assert_eq!(lines.len(), hits.len(), "{pat}");
+        for (line, want) in lines.iter().zip(hits) {
+            assert_eq!(
+                is_match(&re, line.as_bytes(), ignore),
+                *want,
+                "{pat} on {line:?}"
+            );
+        }
+    }
+
+    fn span(pat: &str, ext: bool, ignore: bool, text: &str) -> Option<(usize, usize)> {
+        let re = compile(pat.as_bytes(), ext).expect(pat);
+        leftmost_longest(&re, text.as_bytes(), ignore)
+    }
+
+    #[test]
+    fn proof_match_rows() {
+        row("[a-c]b", false, false, "abc\nabd\nxyz", &[true, true, false]);
+        row("ab[cd]", false, false, "abc\nabd\nxyz", &[true, true, false]);
+        row("[[:digit:]]", false, false, "foo1\nbar", &[true, false]);
+        row("[^[:alpha:]]", false, false, "foo1\nbar", &[true, false]);
+        row("\\(ab\\)*$", false, false, "ab\nabab\nx", &[true, true, true]);
+        row("ab\\|xx", false, false, "ab\nxx", &[true, true]);
+        row("a+b", true, false, "aab\nb", &[true, false]);
+        row("a\\+b", false, false, "aab\nb", &[true, false]);
+        row("a{3}b", true, false, "aaab\nab", &[true, false]);
+        row("a\\{2,\\}b", false, false, "aaab\nab", &[true, false]);
+        row("(ab)\\1", true, false, "abab\nab", &[true, false]);
+        row("\\bb", false, false, "a b\nab", &[true, false]);
+        row("\\<b", false, false, "a b\nab", &[true, false]);
+        row("a**", true, false, "a", &[true]);
+        row("a$\\|^b", false, false, "ab\nba", &[false, true]);
+        row("a+b", false, false, "a+b", &[true]);
+        row("a|b", false, false, "a|b", &[true]);
+        row("a\\.b", false, false, "a.b\naxb", &[true, false]);
+        row("B", false, true, "abc", &[true]);
+        row("\\w\\+", false, false, "word", &[true]);
+
+        assert_eq!(span("[a-c]b", false, false, "abc"), Some((0, 2)));
+        assert_eq!(span("[a-c]b", false, false, "xyz"), None);
+        assert_eq!(span("ab[cd]", false, false, "abd"), Some((0, 3)));
+        assert_eq!(span("[[:digit:]]", false, false, "foo1"), Some((3, 4)));
+        assert_eq!(span("[^[:alpha:]]", false, false, "foo1"), Some((3, 4)));
+        assert_eq!(span("\\(ab\\)*$", false, false, "abab"), Some((0, 4)));
+        assert_eq!(span("\\(ab\\)*$", false, false, "x"), Some((1, 1)));
+        assert_eq!(span("ab\\|xx", false, false, "xx"), Some((0, 2)));
+        assert_eq!(span("a+b", true, false, "aab"), Some((0, 3)));
+        assert_eq!(span("a\\+b", false, false, "aab"), Some((0, 3)));
+        assert_eq!(span("a{3}b", true, false, "aaab"), Some((0, 4)));
+        assert_eq!(span("a\\{2,\\}b", false, false, "aaab"), Some((0, 4)));
+        assert_eq!(span("(ab)\\1", true, false, "abab"), Some((0, 4)));
+        assert_eq!(span("\\bb", false, false, "a b"), Some((2, 3)));
+        assert_eq!(span("\\<b", false, false, "a b"), Some((2, 3)));
+        assert_eq!(span("a**", true, false, "a"), Some((0, 1)));
+        assert_eq!(span("a$\\|^b", false, false, "ba"), Some((0, 1)));
+        assert_eq!(span("a+b", false, false, "a+b"), Some((0, 3)));
+        assert_eq!(span("a|b", false, false, "a|b"), Some((0, 3)));
+        assert_eq!(span("a\\.b", false, false, "a.b"), Some((0, 3)));
+        assert_eq!(span("a\\.b", false, false, "axb"), None);
+        assert_eq!(span("B", false, true, "abc"), Some((1, 2)));
+        assert_eq!(span("\\w\\+", false, false, "word"), Some((0, 4)));
+    }
+
     #[test]
     fn star_of_star_stays_fast() {
         let re = compile(b"(a*)*b", true).unwrap();
