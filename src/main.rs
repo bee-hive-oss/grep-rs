@@ -50,6 +50,10 @@ struct Cfg {
     invert: bool,
     count: bool,
     line_number: bool,
+    /// `-o` / `--only-matching`. Print each non-empty match, not the line.
+    only_matching: bool,
+    /// `-b` / `--byte-offset`. With `-o`, the offset of the match.
+    byte_offset: bool,
     recursive: bool,
     follow: bool,
     /// `Some(true)` is `-H`, `Some(false)` is `-h`, `None` is automatic.
@@ -163,6 +167,8 @@ fn parse_args(
         invert: false,
         count: false,
         line_number: false,
+        only_matching: false,
+        byte_offset: false,
         recursive: false,
         follow: false,
         filename: None,
@@ -274,6 +280,8 @@ fn parse_long(
         "--invert-match" => ps.cfg.invert = true,
         "--count" => ps.cfg.count = true,
         "--line-number" => ps.cfg.line_number = true,
+        "--only-matching" => ps.cfg.only_matching = true,
+        "--byte-offset" => ps.cfg.byte_offset = true,
         "--with-filename" => ps.cfg.filename = Some(true),
         "--no-filename" => ps.cfg.filename = Some(false),
         "--recursive" => ps.cfg.recursive = true,
@@ -323,6 +331,8 @@ fn parse_short(
             'v' => ps.cfg.invert = true,
             'c' => ps.cfg.count = true,
             'n' => ps.cfg.line_number = true,
+            'o' => ps.cfg.only_matching = true,
+            'b' => ps.cfg.byte_offset = true,
             'r' => ps.cfg.recursive = true,
             'R' => {
                 ps.cfg.recursive = true;
@@ -672,12 +682,15 @@ fn search_reader<R: Read>(
     let mut lineno = 0u64;
     let mut count = 0u64;
     let mut file_matched = false;
+    let mut line_off = 0u64;
     loop {
         buf.clear();
         let n = reader.read_until(b'\n', &mut buf)?;
         if n == 0 {
             break;
         }
+        let start = line_off;
+        line_off += n as u64;
         lineno += 1;
         if buf.last() == Some(&b'\n') {
             buf.pop();
@@ -698,13 +711,32 @@ fn search_reader<R: Read>(
         if cfg.files_without_match {
             return Ok(());
         }
-        if !cfg.count {
+        if cfg.count {
+            continue;
+        }
+        if cfg.only_matching {
+            // `-o -v` selects lines but prints nothing. Exit status still follows.
+            if !cfg.invert {
+                for (s, e) in match_spans(&buf, cfg, compiled) {
+                    let off = start + s as u64;
+                    write_line(
+                        stdout,
+                        name,
+                        show_name,
+                        cfg.line_number.then_some(lineno),
+                        cfg.byte_offset.then_some(off),
+                        &buf[s..e],
+                        cfg.null_names,
+                    )?;
+                }
+            }
+        } else {
             write_line(
                 stdout,
                 name,
                 show_name,
-                cfg.line_number,
-                lineno,
+                cfg.line_number.then_some(lineno),
+                cfg.byte_offset.then_some(start),
                 &buf,
                 cfg.null_names,
             )?;
@@ -753,20 +785,109 @@ fn write_line(
     stdout: &mut dyn Write,
     name: &str,
     show_name: bool,
-    line_number: bool,
-    lineno: u64,
+    lineno: Option<u64>,
+    byte_off: Option<u64>,
     buf: &[u8],
     null_names: bool,
 ) -> io::Result<()> {
     if show_name {
         write_name_prefix(stdout, name, null_names)?;
     }
-    if line_number {
+    if let Some(lineno) = lineno {
         write!(stdout, "{lineno}:")?;
+    }
+    if let Some(off) = byte_off {
+        write!(stdout, "{off}:")?;
     }
     stdout.write_all(buf)?;
     stdout.write_all(b"\n")?;
     Ok(())
+}
+
+/// Non-empty matches in order. An empty match is skipped and the search
+/// resumes one byte later, so `o*` prints `oo` and not the empty hit at column 0.
+/// The next match is the leftmost-longest one that starts at or after `from`,
+/// across every pattern. Anchors stay tied to the real buffer.
+fn match_spans(line: &[u8], cfg: &Cfg, compiled: &[regex::Regex]) -> Vec<(usize, usize)> {
+    let mut from = 0;
+    let mut out = Vec::new();
+    while from <= line.len() {
+        let Some((start, end)) = next_span(line, from, cfg, compiled) else {
+            break;
+        };
+        if start < from {
+            from += 1;
+            continue;
+        }
+        if end > start {
+            out.push((start, end));
+            from = end;
+        } else {
+            from = start + 1;
+        }
+    }
+    out
+}
+
+fn next_span(
+    line: &[u8],
+    from: usize,
+    cfg: &Cfg,
+    compiled: &[regex::Regex],
+) -> Option<(usize, usize)> {
+    let mut best: Option<(usize, usize)> = None;
+    if cfg.fixed {
+        for pat in &cfg.patterns {
+            if let Some(span) = literal_from(line, pat.text.as_bytes(), cfg.ignore_case, from) {
+                best = prefer_span(best, span);
+            }
+        }
+    } else {
+        for re in compiled {
+            if let Some(span) = regex::leftmost_longest_from(re, line, cfg.ignore_case, from) {
+                best = prefer_span(best, span);
+            }
+        }
+    }
+    best
+}
+
+fn prefer_span(best: Option<(usize, usize)>, span: (usize, usize)) -> Option<(usize, usize)> {
+    match best {
+        Some((start, end)) if start < span.0 || (start == span.0 && end >= span.1) => best,
+        _ => Some(span),
+    }
+}
+
+fn literal_from(
+    hay: &[u8],
+    pat: &[u8],
+    ignore_case: bool,
+    min_start: usize,
+) -> Option<(usize, usize)> {
+    if min_start > hay.len() {
+        return None;
+    }
+    if pat.is_empty() {
+        return Some((min_start, min_start));
+    }
+    let rest = &hay[min_start..];
+    if pat.len() > rest.len() {
+        return None;
+    }
+    for i in 0..=rest.len() - pat.len() {
+        let window = &rest[i..i + pat.len()];
+        let ok = if ignore_case {
+            window.eq_ignore_ascii_case(pat)
+        } else {
+            window == pat
+        };
+        if ok {
+            let start = min_start + i;
+            return Some((start, start + pat.len()));
+        }
+    }
+    None
 }
 
 fn line_selected(line: &[u8], cfg: &Cfg, compiled: &[regex::Regex]) -> bool {
@@ -1248,5 +1369,83 @@ mod tests {
         assert_eq!(code, 2);
         assert_eq!(out, "");
         assert_eq!(err, format!("grep: {missing}: No such file or directory\n"));
+    }
+
+    #[test]
+    fn only_matching_and_byte_offset_follow_gnu() {
+        let (code, out, err) = run_grep(&["grep", "-o", "foo"], b"foo bar foo\nbaz\n");
+        assert_eq!((code, out.as_str(), err.as_str()), (0, "foo\nfoo\n", ""));
+
+        let (code, out, err) = run_grep(&["grep", "-o", "o*"], b"foo bar\nbaz\n");
+        assert_eq!((code, out.as_str(), err.as_str()), (0, "oo\n", ""));
+
+        let (code, out, err) = run_grep(&["grep", "-o", "ab[cd]"], b"abc abd\n");
+        assert_eq!((code, out.as_str(), err.as_str()), (0, "abc\nabd\n", ""));
+
+        let (code, out, err) = run_grep(&["grep", "-ob", "foo"], b"foo bar foo\n");
+        assert_eq!((code, out.as_str(), err.as_str()), (0, "0:foo\n8:foo\n", ""));
+
+        let (code, out, err) = run_grep(&["grep", "-onb", "bar"], b"x\nfoo bar\n");
+        assert_eq!((code, out.as_str(), err.as_str()), (0, "2:6:bar\n", ""));
+
+        let (code, out, err) = run_grep(&["grep", "-b", "bar"], b"foo\nbar\n");
+        assert_eq!((code, out.as_str(), err.as_str()), (0, "4:bar\n", ""));
+
+        let (code, out, err) = run_grep(&["grep", "-nb", "foo"], b"foo\nbar\n");
+        assert_eq!((code, out.as_str(), err.as_str()), (0, "1:0:foo\n", ""));
+
+        let (code, out, err) = run_grep(&["grep", "-ov", "zzz"], b"foo bar\n");
+        assert_eq!((code, out.as_str(), err.as_str()), (0, "", ""));
+
+        let (code, out, err) = run_grep(&["grep", "-oc", "o"], b"foo\nbar\n");
+        assert_eq!((code, out.as_str(), err.as_str()), (0, "1\n", ""));
+
+        let (code, out, err) = run_grep(&["grep", "-oi", "foo"], b"Foo foo\n");
+        assert_eq!((code, out.as_str(), err.as_str()), (0, "Foo\nfoo\n", ""));
+
+        let (code, out, err) = run_grep(&["grep", "--only-matching", "--byte-offset", "bar"], b"foo\nbar");
+        assert_eq!((code, out.as_str(), err.as_str()), (0, "4:bar\n", ""));
+
+        let (code, out, err) = run_grep(&["grep", "-o", "-e", "a", "-e", "ab"], b"abc\n");
+        assert_eq!((code, out.as_str(), err.as_str()), (0, "ab\n", ""));
+
+        let (code, out, err) = run_grep(&["grep", "-o", "-F", "aa"], b"aaaa\n");
+        assert_eq!((code, out.as_str(), err.as_str()), (0, "aa\naa\n", ""));
+
+        let (code, out, err) = run_grep(&["grep", "-o", "o*"], b"baz\n");
+        assert_eq!((code, out.as_str(), err.as_str()), (0, "", ""));
+
+        let (code, out, err) = run_grep(&["grep", "-o", "o*"], b"");
+        assert_eq!((code, out.as_str(), err.as_str()), (1, "", ""));
+
+        let (code, out, err) = run_grep(&["grep", "-ov", "o"], b"foo\nbar\n");
+        assert_eq!((code, out.as_str(), err.as_str()), (0, "", ""));
+
+        let (code, out, err) = run_grep(&["grep", "-on", "foo"], b"foo bar foo\n");
+        assert_eq!((code, out.as_str(), err.as_str()), (0, "1:foo\n1:foo\n", ""));
+
+        let (code, out, err) = run_grep(&["grep", "-ob", "oo"], b"no\nfoo\n");
+        assert_eq!((code, out.as_str(), err.as_str()), (0, "4:oo\n", ""));
+
+        let (code, out, err) = run_grep(&["grep", "-H", "-nb", "foo"], b"foo\n");
+        assert_eq!(
+            (code, out.as_str(), err.as_str()),
+            (0, "(standard input):1:0:foo\n", "")
+        );
+
+        let (code, out, err) = run_grep(&["grep", "-b", "-Z", "foo"], b"foo\n");
+        assert_eq!((code, out.as_str(), err.as_str()), (0, "0:foo\n", ""));
+
+        let (code, out, err) = run_grep(&["grep", "-oc", "foo"], b"foo\nfoo\n");
+        assert_eq!((code, out.as_str(), err.as_str()), (0, "2\n", ""));
+
+        let dir = Scratch::new("only-matching");
+        let file = dir.path().join("a.txt");
+        fs::write(&file, "foo foo\n").unwrap();
+        let path = file.display().to_string();
+        let (code, out, err) = run_grep(&["grep", "-oH", "foo", &path], b"");
+        assert_eq!(code, 0);
+        assert_eq!(err, "");
+        assert_eq!(out, format!("{path}:foo\n{path}:foo\n"));
     }
 }
