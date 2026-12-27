@@ -54,6 +54,10 @@ struct Cfg {
     only_matching: bool,
     /// `-b` / `--byte-offset`. With `-o`, the offset of the match.
     byte_offset: bool,
+    /// `-w` / `--word-regexp`. The match must sit on word edges.
+    whole_word: bool,
+    /// `-x` / `--line-regexp`. The match must cover the line. Wins over `-w`.
+    whole_line: bool,
     recursive: bool,
     follow: bool,
     /// `Some(true)` is `-H`, `Some(false)` is `-h`, `None` is automatic.
@@ -169,6 +173,8 @@ fn parse_args(
         line_number: false,
         only_matching: false,
         byte_offset: false,
+        whole_word: false,
+        whole_line: false,
         recursive: false,
         follow: false,
         filename: None,
@@ -282,6 +288,8 @@ fn parse_long(
         "--line-number" => ps.cfg.line_number = true,
         "--only-matching" => ps.cfg.only_matching = true,
         "--byte-offset" => ps.cfg.byte_offset = true,
+        "--word-regexp" => ps.cfg.whole_word = true,
+        "--line-regexp" => ps.cfg.whole_line = true,
         "--with-filename" => ps.cfg.filename = Some(true),
         "--no-filename" => ps.cfg.filename = Some(false),
         "--recursive" => ps.cfg.recursive = true,
@@ -333,6 +341,8 @@ fn parse_short(
             'n' => ps.cfg.line_number = true,
             'o' => ps.cfg.only_matching = true,
             'b' => ps.cfg.byte_offset = true,
+            'w' => ps.cfg.whole_word = true,
+            'x' => ps.cfg.whole_line = true,
             'r' => ps.cfg.recursive = true,
             'R' => {
                 ps.cfg.recursive = true;
@@ -808,7 +818,30 @@ fn write_line(
 /// resumes one byte later, so `o*` prints `oo` and not the empty hit at column 0.
 /// The next match is the leftmost-longest one that starts at or after `from`,
 /// across every pattern. Anchors stay tied to the real buffer.
+/// `-x` prints the line once. `-w` prints only matches that sit on word edges.
 fn match_spans(line: &[u8], cfg: &Cfg, compiled: &[regex::Regex]) -> Vec<(usize, usize)> {
+    if cfg.whole_line {
+        if !line.is_empty() && covers_line(line, cfg, compiled) {
+            return vec![(0, line.len())];
+        }
+        return Vec::new();
+    }
+    if cfg.whole_word {
+        let mut from = 0;
+        let mut out = Vec::new();
+        while from <= line.len() {
+            let Some((start, end)) = next_word(line, from, cfg, compiled) else {
+                break;
+            };
+            if end > start {
+                out.push((start, end));
+                from = end;
+            } else {
+                from = start + 1;
+            }
+        }
+        return out;
+    }
     let mut from = 0;
     let mut out = Vec::new();
     while from <= line.len() {
@@ -891,7 +924,11 @@ fn literal_from(
 }
 
 fn line_selected(line: &[u8], cfg: &Cfg, compiled: &[regex::Regex]) -> bool {
-    let hit = if cfg.fixed {
+    let hit = if cfg.whole_line {
+        covers_line(line, cfg, compiled)
+    } else if cfg.whole_word {
+        next_word(line, 0, cfg, compiled).is_some()
+    } else if cfg.fixed {
         cfg.patterns
             .iter()
             .any(|pat| literal_contains(line, pat.text.as_bytes(), cfg.ignore_case))
@@ -901,6 +938,192 @@ fn line_selected(line: &[u8], cfg: &Cfg, compiled: &[regex::Regex]) -> bool {
             .any(|re| regex::is_match(re, line, cfg.ignore_case))
     };
     if cfg.invert { !hit } else { hit }
+}
+
+/// `-x`: some pattern's leftmost-longest match is the entire line.
+fn covers_line(line: &[u8], cfg: &Cfg, compiled: &[regex::Regex]) -> bool {
+    if cfg.fixed {
+        return cfg
+            .patterns
+            .iter()
+            .any(|pat| literal_eq(line, pat.text.as_bytes(), cfg.ignore_case));
+    }
+    compiled.iter().any(|re| {
+        regex::leftmost_longest(re, line, cfg.ignore_case) == Some((0, line.len()))
+    })
+}
+
+fn literal_eq(hay: &[u8], pat: &[u8], ignore_case: bool) -> bool {
+    if ignore_case {
+        hay.eq_ignore_ascii_case(pat)
+    } else {
+        hay == pat
+    }
+}
+
+fn is_word_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+/// A match is a word when neither neighbor is a word byte. The line edges count.
+fn word_bounded(line: &[u8], start: usize, end: usize) -> bool {
+    let prev_ok = start == 0 || !is_word_byte(line[start - 1]);
+    let next_ok = end >= line.len() || !is_word_byte(line[end]);
+    prev_ok && next_ok
+}
+
+/// Longest match that starts at `start` and ends strictly before `prev_end`.
+/// Empty hits do not count: GNU only shortens to a non-empty match.
+fn shorter_exact(
+    line: &[u8],
+    re: &regex::Regex,
+    ignore_case: bool,
+    start: usize,
+    prev_end: usize,
+) -> Option<usize> {
+    if prev_end == 0 || start >= prev_end {
+        return None;
+    }
+    let limit = prev_end - 1;
+    let (s, end) = regex::leftmost_longest_from(re, &line[..limit], ignore_case, start)?;
+    if s != start || end <= start {
+        return None;
+    }
+    Some(end)
+}
+
+/// Longest word-bounded match that starts at `start`, beginning from the
+/// leftmost-longest hit and trying a shorter end before giving up.
+fn tighten_word(
+    line: &[u8],
+    re: &regex::Regex,
+    ignore_case: bool,
+    start: usize,
+    mut end: usize,
+) -> Option<(usize, usize)> {
+    loop {
+        if word_bounded(line, start, end) {
+            return Some((start, end));
+        }
+        let new_end = shorter_exact(line, re, ignore_case, start, end)?;
+        if new_end >= end {
+            return None;
+        }
+        end = new_end;
+    }
+}
+
+fn literal_at(hay: &[u8], pat: &[u8], ignore_case: bool, start: usize) -> Option<(usize, usize)> {
+    if start > hay.len() {
+        return None;
+    }
+    if pat.is_empty() {
+        return Some((start, start));
+    }
+    let end = start + pat.len();
+    if end > hay.len() {
+        return None;
+    }
+    if literal_eq(&hay[start..end], pat, ignore_case) {
+        Some((start, end))
+    } else {
+        None
+    }
+}
+
+/// Next `-w` match at or after `from`, including an empty one.
+/// Across patterns, the leftmost start wins and then the longest end.
+fn next_word(
+    line: &[u8],
+    from: usize,
+    cfg: &Cfg,
+    compiled: &[regex::Regex],
+) -> Option<(usize, usize)> {
+    if cfg.fixed {
+        next_fixed_word(line, from, cfg)
+    } else {
+        next_regex_word(line, from, cfg.ignore_case, compiled)
+    }
+}
+
+fn next_fixed_word(line: &[u8], from: usize, cfg: &Cfg) -> Option<(usize, usize)> {
+    let mut pos = from;
+    while pos <= line.len() {
+        let mut best: Option<(usize, usize)> = None;
+        let mut matched_here = false;
+        for pat in &cfg.patterns {
+            let Some((start, end)) =
+                literal_at(line, pat.text.as_bytes(), cfg.ignore_case, pos)
+            else {
+                continue;
+            };
+            matched_here = true;
+            if word_bounded(line, start, end) {
+                best = prefer_span(best, (start, end));
+            }
+        }
+        if best.is_some() {
+            return best;
+        }
+        if matched_here {
+            pos += 1;
+            continue;
+        }
+        let mut later: Option<usize> = None;
+        for pat in &cfg.patterns {
+            if let Some((start, _)) =
+                literal_from(line, pat.text.as_bytes(), cfg.ignore_case, pos)
+                && (later.is_none() || start < later.unwrap())
+            {
+                later = Some(start);
+            }
+        }
+        match later {
+            Some(start) if start > pos => pos = start,
+            _ => break,
+        }
+    }
+    None
+}
+
+fn next_regex_word(
+    line: &[u8],
+    from: usize,
+    ignore_case: bool,
+    compiled: &[regex::Regex],
+) -> Option<(usize, usize)> {
+    let mut pos = from;
+    while pos <= line.len() {
+        let mut best: Option<(usize, usize)> = None;
+        let mut matched_here = false;
+        let mut later: Option<usize> = None;
+        for re in compiled {
+            let Some((start, end)) =
+                regex::leftmost_longest_from(re, line, ignore_case, pos)
+            else {
+                continue;
+            };
+            if start == pos {
+                matched_here = true;
+                if let Some(span) = tighten_word(line, re, ignore_case, start, end) {
+                    best = prefer_span(best, span);
+                }
+            } else if later.is_none() || start < later.unwrap() {
+                later = Some(start);
+            }
+        }
+        if best.is_some() {
+            return best;
+        }
+        if matched_here {
+            pos += 1;
+        } else if let Some(start) = later {
+            pos = start;
+        } else {
+            break;
+        }
+    }
+    None
 }
 
 fn literal_contains(hay: &[u8], pat: &[u8], ignore_case: bool) -> bool {
@@ -1447,5 +1670,68 @@ mod tests {
         assert_eq!(code, 0);
         assert_eq!(err, "");
         assert_eq!(out, format!("{path}:foo\n{path}:foo\n"));
+    }
+
+    #[test]
+    fn word_and_line_regexp_follow_gnu() {
+        let (code, out, err) = run_grep(&["grep", "-w", "foo"], b"foo bar\nfoobar\n");
+        assert_eq!((code, out.as_str(), err.as_str()), (0, "foo bar\n", ""));
+
+        let (code, out, err) = run_grep(&["grep", "-x", "foo"], b"foo\nfoobar\nxfoo\n");
+        assert_eq!((code, out.as_str(), err.as_str()), (0, "foo\n", ""));
+
+        let (code, out, err) = run_grep(&["grep", "-w", "foo"], b"foo-bar\nfoo_bar\n");
+        assert_eq!((code, out.as_str(), err.as_str()), (0, "foo-bar\n", ""));
+
+        let (code, out, err) = run_grep(&["grep", "-w", "foo"], b"a foobar foo\n");
+        assert_eq!((code, out.as_str(), err.as_str()), (0, "a foobar foo\n", ""));
+
+        let (code, out, err) = run_grep(&["grep", "-w", "ab*"], b"ab abc\n");
+        assert_eq!((code, out.as_str(), err.as_str()), (0, "ab abc\n", ""));
+
+        let (code, out, err) = run_grep(&["grep", "-wx", "foo"], b"foo\nfoo bar\n");
+        assert_eq!((code, out.as_str(), err.as_str()), (0, "foo\n", ""));
+
+        let (code, out, err) = run_grep(&["grep", "-wF", "foo"], b"foo bar\nfoobar\n");
+        assert_eq!((code, out.as_str(), err.as_str()), (0, "foo bar\n", ""));
+
+        let (code, out, err) = run_grep(&["grep", "-xF", "foo"], b"foo\nfoobar\n");
+        assert_eq!((code, out.as_str(), err.as_str()), (0, "foo\n", ""));
+
+        let (code, out, err) = run_grep(&["grep", "-x", ""], b"foo\n\n");
+        assert_eq!((code, out.as_str(), err.as_str()), (0, "\n", ""));
+
+        let (code, out, err) = run_grep(&["grep", "-w", ""], b"foo\n\n");
+        assert_eq!((code, out.as_str(), err.as_str()), (0, "\n", ""));
+
+        let (code, out, err) = run_grep(&["grep", "-wic", "foo"], b"FOO foo\n");
+        assert_eq!((code, out.as_str(), err.as_str()), (0, "1\n", ""));
+
+        let (code, out, err) = run_grep(&["grep", "-wv", "foo"], b"foo\nbar\n");
+        assert_eq!((code, out.as_str(), err.as_str()), (0, "bar\n", ""));
+
+        let (code, out, err) = run_grep(&["grep", "--word-regexp", "foo"], b"foo bar\nfoobar\n");
+        assert_eq!((code, out.as_str(), err.as_str()), (0, "foo bar\n", ""));
+
+        let (code, out, err) = run_grep(&["grep", "--line-regexp", "foo"], b"foo\nfoobar\n");
+        assert_eq!((code, out.as_str(), err.as_str()), (0, "foo\n", ""));
+
+        let (code, out, err) = run_grep(&["grep", "-w", "ab*"], b"abc\n");
+        assert_eq!((code, out.as_str(), err.as_str()), (1, "", ""));
+
+        let (code, out, err) = run_grep(&["grep", "-ow", "a*."], b"a-b\n");
+        assert_eq!((code, out.as_str(), err.as_str()), (0, "a\nb\n", ""));
+
+        let (code, out, err) = run_grep(&["grep", "-o", "-w", "foo"], b"foo foobar foo\n");
+        assert_eq!((code, out.as_str(), err.as_str()), (0, "foo\nfoo\n", ""));
+
+        let (code, out, err) = run_grep(&["grep", "-w", "-e", "foo", "-e", "fo"], b"fo-x\nfoox\nfoo\n");
+        assert_eq!((code, out.as_str(), err.as_str()), (0, "fo-x\nfoo\n", ""));
+
+        let (code, out, err) = run_grep(&["grep", "-ix", "foo"], b"FOO\nfoo\nbar\n");
+        assert_eq!((code, out.as_str(), err.as_str()), (0, "FOO\nfoo\n", ""));
+
+        let (code, out, err) = run_grep(&["grep", "-x", "a*"], b"aaa\nba\n\n");
+        assert_eq!((code, out.as_str(), err.as_str()), (0, "aaa\n\n", ""));
     }
 }
