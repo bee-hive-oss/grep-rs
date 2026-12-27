@@ -1,5 +1,13 @@
 # grep-rs
 
+[![CI](https://img.shields.io/github/actions/workflow/status/bee-hive-oss/grep-rs/.github/workflows/ci.yml?branch=main&label=CI)](https://github.com/bee-hive-oss/grep-rs/blob/main/.github/workflows/ci.yml)
+[![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg)](LICENSE)
+[![5/128](https://img.shields.io/badge/official_suite-5%2F128-yellow)](SCOREBOARD.md)
+
+Part of [Bee Hive OSS](https://beehive-oss.pages.dev).
+
+grep-rs is a faithful Rust port of GNU grep 3.12. The current official-suite score is 5/128. The full history is in [SCOREBOARD.md](SCOREBOARD.md).
+
 A faithful Rust port of [GNU grep](https://www.gnu.org/software/grep/) 3.12.
 The program is meant to match GNU grep: the same messages, exit codes, and
 files written. It does not add features beyond that port.
