@@ -3,6 +3,8 @@
 //! `--exclude-from` is read once into one list and applied to every file
 //! operand. A second open of a FIFO or of stdin is what hangs GNU grep 3.12.
 
+mod regex;
+
 use std::env;
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -29,10 +31,16 @@ fn help_text() -> &'static str {
     include_str!("help.txt")
 }
 
+struct Pat {
+    text: String,
+    /// Set for `-f` / `--file`: the file name and a 1-based line number.
+    from_file: Option<(String, u32)>,
+}
+
 struct Cfg {
     /// Each pattern is matched on its own. Joining `-f` patterns into one
     /// alternation is quadratic in the pattern count (GNU grep bug 82134).
-    patterns: Vec<String>,
+    patterns: Vec<Pat>,
     files: Vec<String>,
     /// Globs from `--exclude` and `--exclude-from`, kept as separate strings.
     excludes: Vec<String>,
@@ -98,6 +106,14 @@ fn drive(
         Ok(cfg) => cfg,
         Err(code) => return code,
     };
+    let compiled = if cfg.fixed {
+        Vec::new()
+    } else {
+        match compile_patterns(&cfg, &name, stderr) {
+            Ok(compiled) => compiled,
+            Err(code) => return code,
+        }
+    };
     let show_operands = match cfg.filename {
         Some(v) => v,
         None => cfg.files.len() >= 2,
@@ -109,6 +125,7 @@ fn drive(
     let files = cfg.files.clone();
     let mut job = Job {
         cfg: &cfg,
+        compiled: &compiled,
         name: &name,
         stdin,
         stdout,
@@ -175,7 +192,7 @@ fn parse_args(
         } else if !ps.options_done && a.starts_with('-') && a != "-" {
             parse_short(&a, &mut ps, stdin, stderr)?;
         } else if !ps.got_pattern {
-            push_patterns(&mut ps.cfg.patterns, &a);
+            push_pats(&mut ps.cfg.patterns, &a);
             ps.got_pattern = true;
         } else {
             ps.cfg.files.push(a);
@@ -231,13 +248,13 @@ fn parse_long(
         }
         "--regexp" => {
             let pat = need_val(inline, ps, "regexp", stderr)?;
-            push_patterns(&mut ps.cfg.patterns, &pat);
+            push_pats(&mut ps.cfg.patterns, &pat);
             ps.got_pattern = true;
         }
         "--file" => {
             let path = need_val(inline, ps, "file", stderr)?;
             let lines = read_list_once(&path, ps.name, stdin, stderr, ps.cfg.no_messages)?;
-            ps.cfg.patterns.extend(lines);
+            push_file_pats(&mut ps.cfg.patterns, &path, lines);
             ps.got_pattern = true;
         }
         "--fixed-strings" => {
@@ -326,14 +343,14 @@ fn parse_short(
             'Z' => ps.cfg.null_names = true,
             'e' => {
                 let pat = short_val(&chars, k, ps, "e", stderr)?;
-                push_patterns(&mut ps.cfg.patterns, &pat);
+                push_pats(&mut ps.cfg.patterns, &pat);
                 ps.got_pattern = true;
                 break;
             }
             'f' => {
                 let path = short_val(&chars, k, ps, "f", stderr)?;
                 let lines = read_list_once(&path, ps.name, stdin, stderr, ps.cfg.no_messages)?;
-                ps.cfg.patterns.extend(lines);
+                push_file_pats(&mut ps.cfg.patterns, &path, lines);
                 ps.got_pattern = true;
                 break;
             }
@@ -397,6 +414,62 @@ fn bad_opt(name: &str, opt: &str, stderr: &mut dyn Write) -> i32 {
 
 /// Split a pattern or exclude string on newlines. A trailing newline does not
 /// add an extra empty field. An empty string is one empty field.
+fn push_pats(dst: &mut Vec<Pat>, raw: &str) {
+    let mut texts = Vec::new();
+    push_patterns(&mut texts, raw);
+    for text in texts {
+        dst.push(Pat {
+            text,
+            from_file: None,
+        });
+    }
+}
+
+fn push_file_pats(dst: &mut Vec<Pat>, path: &str, lines: Vec<String>) {
+    for (n, text) in lines.into_iter().enumerate() {
+        dst.push(Pat {
+            text,
+            from_file: Some((path.to_string(), (n as u32) + 1)),
+        });
+    }
+}
+
+fn compile_patterns(cfg: &Cfg, name: &str, stderr: &mut dyn Write) -> Result<Vec<regex::Regex>, i32> {
+    let mut compiled = Vec::new();
+    let mut errors: Vec<(&Pat, regex::CompileError)> = Vec::new();
+    let mut warnings = Vec::new();
+    for pat in &cfg.patterns {
+        match regex::compile(pat.text.as_bytes(), cfg.extended) {
+            Ok(re) => {
+                for w in re.warnings() {
+                    warnings.push(w.message());
+                }
+                compiled.push(re);
+            }
+            Err(err) => errors.push((pat, err)),
+        }
+    }
+    if !errors.is_empty() {
+        for (pat, err) in &errors {
+            for w in &err.warnings {
+                let _ = writeln!(stderr, "{name}: warning: {}", w.message());
+            }
+            if err.message == "stack overflow" {
+                let _ = writeln!(stderr, "{name}: stack overflow");
+            } else if let Some((file, line)) = &pat.from_file {
+                let _ = writeln!(stderr, "{name}: {file}:{line}: {}", err.message);
+            } else {
+                let _ = writeln!(stderr, "{name}: {}", err.message);
+            }
+        }
+        return Err(2);
+    }
+    for w in warnings {
+        let _ = writeln!(stderr, "{name}: warning: {w}");
+    }
+    Ok(compiled)
+}
+
 fn push_patterns(dst: &mut Vec<String>, raw: &str) {
     if raw.is_empty() {
         dst.push(String::new());
@@ -471,6 +544,7 @@ fn report_io_owned(name: &str, path: &str, msg: &str, stderr: &mut dyn Write) {
 
 struct Job<'a> {
     cfg: &'a Cfg,
+    compiled: &'a [regex::Regex],
     name: &'a str,
     stdin: &'a mut dyn Read,
     stdout: &'a mut dyn Write,
@@ -485,7 +559,15 @@ fn visit(job: &mut Job<'_>, path: &Path, command_line: bool, show_name: bool) {
     if path.as_os_str() == "-" {
         let label = "(standard input)";
         let stdin = &mut *job.stdin;
-        let result = search_reader(label, show_name, stdin, job.cfg, job.stdout, job.run);
+        let result = search_reader(
+            label,
+            show_name,
+            stdin,
+            job.cfg,
+            job.compiled,
+            job.stdout,
+            job.run,
+        );
         if let Err(err) = result {
             report_io(job.name, label, &err, job.cfg.no_messages, job.stderr);
             job.run.had_error = true;
@@ -556,7 +638,15 @@ fn visit(job: &mut Job<'_>, path: &Path, command_line: bool, show_name: bool) {
     }
     match File::open(path) {
         Ok(file) => {
-            if let Err(err) = search_reader(&shown, show_name, file, job.cfg, job.stdout, job.run) {
+            if let Err(err) = search_reader(
+                &shown,
+                show_name,
+                file,
+                job.cfg,
+                job.compiled,
+                job.stdout,
+                job.run,
+            ) {
                 report_io(job.name, &shown, &err, job.cfg.no_messages, job.stderr);
                 job.run.had_error = true;
             }
@@ -573,6 +663,7 @@ fn search_reader<R: Read>(
     show_name: bool,
     reader: R,
     cfg: &Cfg,
+    compiled: &[regex::Regex],
     stdout: &mut dyn Write,
     run: &mut Run,
 ) -> io::Result<()> {
@@ -591,7 +682,7 @@ fn search_reader<R: Read>(
         if buf.last() == Some(&b'\n') {
             buf.pop();
         }
-        if !line_selected(&buf, cfg) {
+        if !line_selected(&buf, cfg, compiled) {
             continue;
         }
         run.matched = true;
@@ -678,62 +769,17 @@ fn write_line(
     Ok(())
 }
 
-fn line_selected(line: &[u8], cfg: &Cfg) -> bool {
-    let hit = cfg.patterns.iter().any(|pat| one_pattern(line, pat, cfg));
-    if cfg.invert { !hit } else { hit }
-}
-
-fn one_pattern(line: &[u8], pat: &str, cfg: &Cfg) -> bool {
-    if cfg.fixed {
-        return literal_contains(line, pat.as_bytes(), cfg.ignore_case);
-    }
-    if cfg.extended {
-        return split_alts(pat).iter().any(|alt| {
-            if is_literal(alt.as_bytes(), true) {
-                literal_contains(line, alt.as_bytes(), cfg.ignore_case)
-            } else {
-                regex_search(line, alt.as_bytes(), cfg.ignore_case, true)
-            }
-        });
-    }
-    if is_literal(pat.as_bytes(), false) {
-        literal_contains(line, pat.as_bytes(), cfg.ignore_case)
+fn line_selected(line: &[u8], cfg: &Cfg, compiled: &[regex::Regex]) -> bool {
+    let hit = if cfg.fixed {
+        cfg.patterns
+            .iter()
+            .any(|pat| literal_contains(line, pat.text.as_bytes(), cfg.ignore_case))
     } else {
-        regex_search(line, pat.as_bytes(), cfg.ignore_case, false)
-    }
-}
-
-fn split_alts(pat: &str) -> Vec<&str> {
-    let bytes = pat.as_bytes();
-    let mut out = Vec::new();
-    let mut start = 0;
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'\\' && i + 1 < bytes.len() {
-            i += 2;
-            continue;
-        }
-        if bytes[i] == b'|' {
-            out.push(&pat[start..i]);
-            start = i + 1;
-        }
-        i += 1;
-    }
-    out.push(&pat[start..]);
-    out
-}
-
-fn is_literal(pat: &[u8], extended: bool) -> bool {
-    let mut i = 0;
-    while i < pat.len() {
-        match pat[i] {
-            b'.' | b'*' | b'[' | b'\\' | b'^' | b'$' => return false,
-            b'?' | b'+' | b'(' | b')' | b'{' | b'|' if extended => return false,
-            _ => {}
-        }
-        i += 1;
-    }
-    true
+        compiled
+            .iter()
+            .any(|re| regex::is_match(re, line, cfg.ignore_case))
+    };
+    if cfg.invert { !hit } else { hit }
 }
 
 fn literal_contains(hay: &[u8], pat: &[u8], ignore_case: bool) -> bool {
@@ -750,80 +796,6 @@ fn literal_contains(hay: &[u8], pat: &[u8], ignore_case: bool) -> bool {
             window == pat
         }
     })
-}
-
-fn regex_search(text: &[u8], pat: &[u8], ignore_case: bool, extended: bool) -> bool {
-    if pat.is_empty() {
-        return true;
-    }
-    if pat[0] == b'^' {
-        return regex_at(text, &pat[1..], ignore_case, extended);
-    }
-    for i in 0..=text.len() {
-        if regex_at(&text[i..], pat, ignore_case, extended) {
-            return true;
-        }
-    }
-    false
-}
-
-fn regex_at(text: &[u8], pat: &[u8], ignore_case: bool, extended: bool) -> bool {
-    if pat.is_empty() {
-        return true;
-    }
-    if pat[0] == b'$' && pat.len() == 1 {
-        return text.is_empty();
-    }
-    let (any, byte, atom_len) = atom_at(pat);
-    let rest = &pat[atom_len..];
-    let quant = rest.first().copied();
-    let starred = quant == Some(b'*') || (extended && quant == Some(b'?'));
-    if starred {
-        let after = &rest[1..];
-        if quant == Some(b'?') {
-            if regex_at(text, after, ignore_case, extended) {
-                return true;
-            }
-            return !text.is_empty()
-                && atom_eq(text[0], any, byte, ignore_case)
-                && regex_at(&text[1..], after, ignore_case, extended);
-        }
-        if regex_at(text, after, ignore_case, extended) {
-            return true;
-        }
-        let mut i = 0;
-        while i < text.len() && atom_eq(text[i], any, byte, ignore_case) {
-            i += 1;
-            if regex_at(&text[i..], after, ignore_case, extended) {
-                return true;
-            }
-        }
-        return false;
-    }
-    !text.is_empty()
-        && atom_eq(text[0], any, byte, ignore_case)
-        && regex_at(&text[1..], rest, ignore_case, extended)
-}
-
-fn atom_at(pat: &[u8]) -> (bool, u8, usize) {
-    if pat[0] == b'\\' && pat.len() >= 2 {
-        (false, pat[1], 2)
-    } else if pat[0] == b'.' {
-        (true, 0, 1)
-    } else {
-        (false, pat[0], 1)
-    }
-}
-
-fn atom_eq(byte: u8, any: bool, atom: u8, ignore_case: bool) -> bool {
-    if any {
-        return byte != b'\n';
-    }
-    if ignore_case {
-        byte.eq_ignore_ascii_case(&atom)
-    } else {
-        byte == atom
-    }
 }
 
 fn file_excluded(path: &str, patterns: &[String], command_line: bool) -> bool {
