@@ -1,9 +1,94 @@
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::io::{self, Write};
 
 use crate::cli::Cfg;
 use crate::regex;
 use crate::search::match_spans;
+
+/// Digits in `INTMAX_MAX`. GNU uses this when the file size is not a regular
+/// file's `st_size` (standard input, a pipe, a device).
+const UNKNOWN_OFFSET_WIDTH: usize = 19;
+
+// `search` calls `write_line` with no `Cfg`, and this ticket cannot change
+// that call. The parser stashes `-T` on the thread that is about to print.
+// A later `drive` in the same test that also passes `-T` sets it again
+// before printing. Paths that already hold `Cfg` refresh the stash from
+// `cfg.initial_tab`.
+thread_local! {
+    static INITIAL_TAB: Cell<bool> = const { Cell::new(false) };
+    static WIDTH_CACHE: RefCell<Option<WidthHit>> = const { RefCell::new(None) };
+}
+
+struct WidthHit {
+    name: String,
+    line_numbers: bool,
+    width: usize,
+}
+
+fn tab_enabled() -> bool {
+    INITIAL_TAB.with(|flag| flag.get())
+}
+
+fn sync_tab(cfg: &Cfg) {
+    INITIAL_TAB.with(|flag| flag.set(cfg.initial_tab));
+}
+
+fn enable_initial_tab(ps: &mut crate::cli::Parse<'_>) {
+    ps.cfg.initial_tab = true;
+    INITIAL_TAB.with(|flag| flag.set(true));
+    // The next command may stat a different size for the same path.
+    WIDTH_CACHE.with(|slot| *slot.borrow_mut() = None);
+}
+
+fn decimal_digits(n: u64) -> usize {
+    if n == 0 { 1 } else { n.ilog10() as usize + 1 }
+}
+
+/// Regular-file size, if this name is a path GNU would take `st_size` from.
+/// `(standard input)` is the label `visit` uses, not a path.
+fn usable_file_len(name: &str) -> Option<u64> {
+    if name == "(standard input)" {
+        return None;
+    }
+    let meta = std::fs::metadata(name).ok()?;
+    if meta.is_file() {
+        Some(meta.len())
+    } else {
+        None
+    }
+}
+
+/// GNU's `offset_width`: digits of the file size, plus one when `-n` is on
+/// so a size of `10^k - 1` still pads the origin-1 line number. Unknown
+/// sizes use the width of `intmax`.
+fn offset_width(name: &str, line_numbers: bool) -> usize {
+    WIDTH_CACHE.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if let Some(hit) = slot.as_ref()
+            && hit.line_numbers == line_numbers
+            && hit.name == name
+        {
+            return hit.width;
+        }
+        let width = match usable_file_len(name) {
+            Some(size) => {
+                let mut num = size;
+                if line_numbers && num < i64::MAX as u64 {
+                    num += 1;
+                }
+                decimal_digits(num)
+            }
+            None => UNKNOWN_OFFSET_WIDTH,
+        };
+        *slot = Some(WidthHit {
+            name: name.to_string(),
+            line_numbers,
+            width,
+        });
+        width
+    })
+}
 
 pub(crate) fn write_count(
     stdout: &mut dyn Write,
@@ -66,13 +151,35 @@ pub(crate) fn write_line(
             stdout.write_all(&[sep])?;
         }
     }
+    let tab = tab_enabled();
+    let width = if tab && (head.lineno.is_some() || head.byte_off.is_some()) {
+        offset_width(head.name, head.lineno.is_some())
+    } else {
+        0
+    };
     if let Some(lineno) = head.lineno {
-        write!(stdout, "{lineno}")?;
+        if tab {
+            write!(stdout, "{lineno:>width$}")?;
+        } else {
+            write!(stdout, "{lineno}")?;
+        }
         stdout.write_all(&[sep])?;
     }
     if let Some(off) = head.byte_off {
-        write!(stdout, "{off}")?;
+        if tab {
+            write!(stdout, "{off:>width$}")?;
+        } else {
+            write!(stdout, "{off}")?;
+        }
         stdout.write_all(&[sep])?;
+    }
+    // GNU inserts the tab only when a prefix was printed and the content
+    // itself is non-empty. An empty line keeps `1:` with no tab.
+    if tab
+        && !buf.is_empty()
+        && (head.show_name || head.lineno.is_some() || head.byte_off.is_some())
+    {
+        stdout.write_all(b"\t")?;
     }
     stdout.write_all(buf)?;
     stdout.write_all(b"\n")?;
@@ -87,6 +194,7 @@ pub(crate) fn write_only_matches(
     start: u64,
     buf: &[u8],
 ) -> io::Result<()> {
+    sync_tab(cfg);
     for (s, e) in match_spans(buf, cfg, compiled) {
         let off = start + s as u64;
         write_line(
@@ -177,6 +285,7 @@ impl CtxOut<'_> {
         selected: bool,
         compiled: &[regex::Regex],
     ) -> io::Result<()> {
+        sync_tab(self.cfg);
         self.emitted = true;
         self.last_lineno = lineno;
         if self.cfg.only_matching {
@@ -214,22 +323,255 @@ impl CtxOut<'_> {
     }
 }
 
-/// Wave 1 hook. `-T` is still an unrecognized option.
+/// `-T` inside a cluster. The cluster continues; this flag takes no value.
 pub(crate) fn parse_initial_tab_short(
     ps: &mut crate::cli::Parse<'_>,
     _arg: &str,
     _inline: Option<&str>,
-    stderr: &mut dyn std::io::Write,
+    _stderr: &mut dyn std::io::Write,
 ) -> Result<(), i32> {
-    Err(crate::cli::bad_opt(ps.name, "-T", stderr))
+    enable_initial_tab(ps);
+    Ok(())
 }
 
-/// Wave 1 hook. `--initial-tab` is still an unrecognized option.
+/// `--initial-tab`. An attached value is an error, same as other flags.
 pub(crate) fn parse_initial_tab_long(
     ps: &mut crate::cli::Parse<'_>,
-    arg: &str,
-    _inline: Option<&str>,
+    _arg: &str,
+    inline: Option<&str>,
     stderr: &mut dyn std::io::Write,
 ) -> Result<(), i32> {
-    Err(crate::cli::bad_opt(ps.name, arg, stderr))
+    if inline.is_some() {
+        let name = ps.name;
+        let _ = writeln!(
+            stderr,
+            "{name}: option '--initial-tab' doesn't allow an argument"
+        );
+        let _ = crate::cli::usage(ps.name, stderr);
+        return Err(2);
+    }
+    enable_initial_tab(ps);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Cursor;
+    use std::path::PathBuf;
+
+    fn run(args: &[&str], stdin: &[u8]) -> (i32, Vec<u8>, Vec<u8>) {
+        let owned: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
+        let mut input = Cursor::new(stdin);
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = crate::cli::drive(&owned, &mut input, &mut out, &mut err);
+        (code, out, err)
+    }
+
+    /// Thirteen 2-byte lines. `a` is on lines 1, 3, 5, and 13. Size is 26.
+    fn lines_26() -> Vec<u8> {
+        let mut buf = Vec::with_capacity(26);
+        for i in 1..=13 {
+            if matches!(i, 1 | 3 | 5 | 13) {
+                buf.extend_from_slice(b"a\n");
+            } else {
+                buf.extend_from_slice(b"x\n");
+            }
+        }
+        assert_eq!(buf.len(), 26);
+        buf
+    }
+
+    struct Scratch {
+        path: PathBuf,
+    }
+
+    impl Scratch {
+        fn new(label: &str) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "grep-rs-tab-{label}-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            std::fs::create_dir_all(&path).unwrap();
+            Self { path }
+        }
+
+        fn write(&self, name: &str, bytes: &[u8]) -> String {
+            let path = self.path.join(name);
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            std::fs::write(&path, bytes).unwrap();
+            path.display().to_string()
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    #[test]
+    fn initial_tab_without_prefix_changes_nothing() {
+        let dir = Scratch::new("plain");
+        let f = dir.write("f", &lines_26());
+        let (code, out, err) = run(&["grep", "-T", "a", &f], b"");
+        assert_eq!(code, 0);
+        assert!(err.is_empty(), "{err:?}");
+        assert_eq!(out, b"a\na\na\na\n");
+    }
+
+    #[test]
+    fn initial_tab_aligns_line_numbers() {
+        let dir = Scratch::new("n");
+        let f = dir.write("f", &lines_26());
+        let (code, out, err) = run(&["grep", "-T", "-n", "a", &f], b"");
+        assert_eq!(code, 0);
+        assert!(err.is_empty(), "{err:?}");
+        assert_eq!(out, b" 1:\ta\n 3:\ta\n 5:\ta\n13:\ta\n");
+
+        // `-T` inside a cluster does not swallow the following flag.
+        let (code, out, err) = run(&["grep", "-Tn", "a", &f], b"");
+        assert_eq!(code, 0);
+        assert!(err.is_empty(), "{err:?}");
+        assert_eq!(out, b" 1:\ta\n 3:\ta\n 5:\ta\n13:\ta\n");
+
+        // Size 9 with `-n` is digits of 9 + 1 = 10, so the field is 2 wide.
+        // An empty line has a prefix but no tab.
+        let nine = dir.write("nine", b"aaaaaaaa\n");
+        let (code, out, err) = run(&["grep", "-T", "-n", "a", &nine], b"");
+        assert_eq!(code, 0);
+        assert!(err.is_empty(), "{err:?}");
+        assert_eq!(out, b" 1:\taaaaaaaa\n");
+        let empty = dir.write("empty", b"\n");
+        let (code, out, err) = run(&["grep", "-T", "-n", "^$", &empty], b"");
+        assert_eq!(code, 0);
+        assert!(err.is_empty(), "{err:?}");
+        assert_eq!(out, b"1:\n");
+    }
+
+    #[test]
+    fn initial_tab_aligns_byte_offsets() {
+        let dir = Scratch::new("b");
+        let f = dir.write("f", &lines_26());
+        let (code, out, err) = run(&["grep", "-T", "-b", "a", &f], b"");
+        assert_eq!(code, 0);
+        assert!(err.is_empty(), "{err:?}");
+        assert_eq!(out, b" 0:\ta\n 4:\ta\n 8:\ta\n24:\ta\n");
+
+        // Without `-n`, width is the digits of the size itself. 9 is one digit.
+        let nine = dir.write("nine", b"aaaaaaaa\n");
+        let (code, out, err) = run(&["grep", "-T", "-b", "a", &nine], b"");
+        assert_eq!(code, 0);
+        assert!(err.is_empty(), "{err:?}");
+        assert_eq!(out, b"0:\taaaaaaaa\n");
+    }
+
+    #[test]
+    fn initial_tab_aligns_line_number_and_byte_offset() {
+        let dir = Scratch::new("nb");
+        let f = dir.write("f", &lines_26());
+        let (code, out, err) = run(&["grep", "-T", "-n", "-b", "a", &f], b"");
+        assert_eq!(code, 0);
+        assert!(err.is_empty(), "{err:?}");
+        assert_eq!(out, b" 1: 0:\ta\n 3: 4:\ta\n 5: 8:\ta\n13:24:\ta\n");
+    }
+
+    #[test]
+    fn initial_tab_after_file_name() {
+        let dir = Scratch::new("name");
+        let f = dir.write("f", &lines_26());
+        let sub = dir.write("d/f1", b"x\na\n");
+        let (code, out, err) = run(&["grep", "-T", "a", &f, &sub], b"");
+        assert_eq!(code, 0);
+        assert!(err.is_empty(), "{err:?}");
+        let mut expect = Vec::new();
+        for _ in 0..4 {
+            expect.extend(format!("{f}:\ta\n").into_bytes());
+        }
+        expect.extend(format!("{sub}:\ta\n").into_bytes());
+        assert_eq!(out, expect);
+
+        let (code, out, err) = run(&["grep", "-T", "-H", "-n", "a", &f, &sub], b"");
+        assert_eq!(code, 0);
+        assert!(err.is_empty(), "{err:?}");
+        let expect = format!("{f}: 1:\ta\n{f}: 3:\ta\n{f}: 5:\ta\n{f}:13:\ta\n{sub}:2:\ta\n");
+        assert_eq!(out, expect.into_bytes());
+
+        let (code, out, err) = run(&["grep", "-T", "-H", "-Z", "a", &f], b"");
+        assert_eq!(code, 0);
+        assert!(err.is_empty(), "{err:?}");
+        let mut expect = Vec::new();
+        for _ in 0..4 {
+            expect.extend(f.as_bytes());
+            expect.extend_from_slice(b"\0\ta\n");
+        }
+        assert_eq!(out, expect);
+    }
+
+    #[test]
+    fn initial_tab_stdin_uses_19_wide_field() {
+        let (code, out, err) = run(&["grep", "-T", "-n", "a"], b"a\n");
+        assert_eq!(code, 0);
+        assert!(err.is_empty(), "{err:?}");
+        let mut expect = vec![b' '; 18];
+        expect.extend_from_slice(b"1:\ta\n");
+        assert_eq!(out, expect);
+    }
+
+    #[test]
+    fn initial_tab_on_context_lines_but_not_group_separator() {
+        let dir = Scratch::new("ctx");
+        let f = dir.write("f", &lines_26());
+        let (code, out, err) = run(&["grep", "-T", "-n", "-A1", "a", &f], b"");
+        assert_eq!(code, 0);
+        assert!(err.is_empty(), "{err:?}");
+        assert_eq!(
+            out,
+            b" 1:\ta\n 2-\tx\n 3:\ta\n 4-\tx\n 5:\ta\n 6-\tx\n--\n13:\ta\n"
+        );
+    }
+
+    #[test]
+    fn initial_tab_leaves_count_and_file_lists_alone() {
+        let dir = Scratch::new("list");
+        let f = dir.write("f", &lines_26());
+        let (code, out, err) = run(&["grep", "-T", "-c", "a", &f], b"");
+        assert_eq!(code, 0);
+        assert!(err.is_empty(), "{err:?}");
+        assert_eq!(out, b"4\n");
+
+        let (code, out, err) = run(&["grep", "-T", "-H", "-c", "a", &f], b"");
+        assert_eq!(code, 0);
+        assert!(err.is_empty(), "{err:?}");
+        assert_eq!(out, format!("{f}:4\n").into_bytes());
+
+        let (code, out, err) = run(&["grep", "-T", "-l", "a", &f], b"");
+        assert_eq!(code, 0);
+        assert!(err.is_empty(), "{err:?}");
+        assert_eq!(out, format!("{f}\n").into_bytes());
+
+        let (code, out, err) = run(&["grep", "-T", "-L", "b", &f], b"");
+        assert_eq!(code, 1);
+        assert!(err.is_empty(), "{err:?}");
+        assert_eq!(out, format!("{f}\n").into_bytes());
+    }
+
+    #[test]
+    fn initial_tab_long_option_rejects_argument() {
+        let (code, out, err) = run(&["grep", "--initial-tab=x", "a"], b"a\n");
+        assert_eq!(code, 2);
+        assert!(out.is_empty());
+        assert_eq!(
+            err,
+            b"grep: option '--initial-tab' doesn't allow an argument\n\
+Usage: grep [OPTION]... PATTERNS [FILE]...\n\
+Try 'grep --help' for more information.\n"
+        );
+    }
 }
