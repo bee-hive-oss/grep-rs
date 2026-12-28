@@ -396,6 +396,18 @@ fn parse_long(
         }
         "--null" => ps.cfg.null_names = true,
         "--text" => ps.cfg.binary = BinaryMode::Text,
+        // Exact match only, so `--binary-files` and `--binar` stay on their own paths.
+        "--binary" => {
+            if inline.is_some() {
+                let name = ps.name;
+                let _ = writeln!(
+                    stderr,
+                    "{name}: option '--binary' doesn't allow an argument"
+                );
+                let _ = usage(ps.name, stderr);
+                return Err(2);
+            }
+        }
         "--binary-files" => {
             let v = need_binary_files(inline, ps, stderr)?;
             ps.cfg.binary = match v.as_str() {
@@ -479,6 +491,9 @@ fn parse_short(
             }
             'Z' => ps.cfg.null_names = true,
             'a' => ps.cfg.binary = BinaryMode::Text,
+            // `-U` is a no-op on Unix. It does not strip CR, and the cluster continues.
+            'U' => {}
+
             'I' => ps.cfg.binary = BinaryMode::WithoutMatch,
             'A' => {
                 let v = short_val(&chars, k, ps, "A", stderr)?;
@@ -736,4 +751,80 @@ pub(crate) fn lines_from(text: &str) -> Vec<String> {
     text.split_inclusive('\n')
         .map(|line| line.strip_suffix('\n').unwrap_or(line).to_string())
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    fn run_grep_bytes(args: &[&str], stdin: &[u8]) -> (i32, Vec<u8>, Vec<u8>) {
+        let owned: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
+        let mut input = Cursor::new(stdin);
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = drive(&owned, &mut input, &mut out, &mut err);
+        (code, out, err)
+    }
+
+    #[test]
+    fn dash_u_is_accepted_and_keeps_cr() {
+        let (code, out, err) = run_grep_bytes(&["grep", "-U", "a"], b"a\r\nb\r\n");
+        assert_eq!(
+            (code, out.as_slice(), err.as_slice()),
+            (0, b"a\r\n".as_slice(), b"" as &[u8])
+        );
+    }
+
+    #[test]
+    fn long_binary_is_accepted_and_keeps_cr() {
+        let (code, out, err) = run_grep_bytes(&["grep", "--binary", "a"], b"a\r\nb\r\n");
+        assert_eq!(
+            (code, out.as_slice(), err.as_slice()),
+            (0, b"a\r\n".as_slice(), b"" as &[u8])
+        );
+    }
+
+    #[test]
+    fn dash_u_inside_cluster() {
+        let (code, out, err) = run_grep_bytes(&["grep", "-Ux", "a."], b"a\r\n");
+        assert_eq!(
+            (code, out.as_slice(), err.as_slice()),
+            (0, b"a\r\n".as_slice(), b"" as &[u8])
+        );
+    }
+
+    #[test]
+    fn long_binary_rejects_argument() {
+        let (code, out, err) = run_grep_bytes(&["grep", "--binary=x", "a"], b"a\r\n");
+        assert_eq!(code, 2);
+        assert!(out.is_empty());
+        assert_eq!(
+            err,
+            b"grep: option '--binary' doesn't allow an argument\n\
+Usage: grep [OPTION]... PATTERNS [FILE]...\n\
+Try 'grep --help' for more information.\n"
+        );
+    }
+
+    #[test]
+    fn binary_files_still_parsed() {
+        let (code, out, err) = run_grep_bytes(&["grep", "--binary-files=text", "foo"], b"foo\n");
+        assert_eq!(
+            (code, out.as_slice(), err.as_slice()),
+            (0, b"foo\n".as_slice(), b"" as &[u8])
+        );
+    }
+
+    #[test]
+    fn dash_u_without_pattern_prints_usage() {
+        let (code, out, err) = run_grep_bytes(&["grep", "-U"], b"");
+        assert_eq!(code, 2);
+        assert!(out.is_empty());
+        assert_eq!(
+            err,
+            b"Usage: grep [OPTION]... PATTERNS [FILE]...\n\
+Try 'grep --help' for more information.\n"
+        );
+    }
 }
