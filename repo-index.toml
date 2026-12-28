@@ -1,4 +1,63 @@
 # grep-rs repo index: the one per-repo settings file, read from main.
+
+# [modules]: the map a bot reads first, one line per path.
+# Each key is a path or glob, and each value says what lives there and its entrypoint.
+[modules]
+"src/main.rs" = "grep binary: program_name, main, dispatch and drive; CLI parsing in parse_args, parse_long and parse_short into Cfg; pattern loading in push_pats, push_file_pats and compile_patterns; file walking in visit; scanning in search_reader, search_by_line and search_by_buffer; matching in line_selected, match_spans and covers_line; output in on_line, CtxOut, write_count and write_only_matches; exclude globs in file_excluded and glob_match; unit tests in mod tests. Entrypoint: main."
+"src/regex.rs" = "GNU BRE and ERE engine: regex_check, dfa_lex and parse_toks build the Node tree, compile_prog builds the Op program, thompson and back_search match. Public API used by src/main.rs: compile, is_match, leftmost_longest, leftmost_longest_from, Regex, CompileError and Warning. Unit tests in mod tests."
+"src/help.txt" = "Canned GNU grep --help text for 3.12, included by help_text in src/main.rs."
+"src/version.txt" = "Canned GNU grep --version text for 3.12, included by version_text in src/main.rs."
+"Cargo.toml" = "Crate grep, edition 2024, GPL-3.0-or-later, one [[bin]] grep at src/main.rs."
+"tests/" = "Test harnesses, baselines and cases run by ./check.sh. Protected: change only when a ticket names the file."
+"tests/cases/*.json" = "Starter smoke cases (01_version to 12_extended_or) scored by tests/starter_harness.py."
+"tests/starter_harness.py" = "Runs tests/cases/*.json against a candidate binary and prints STARTER: passed / total."
+"tests/run_gnu_testsuite.sh" = "Runs the official GNU suite through tests/run_gnu_testsuite.py using tests/suite.conf and prints passed/total."
+"tests/run_gnu_testsuite.py" = "Python driver for the official GNU grep 3.12 suite."
+"tests/suite.conf" = "BIN_NAME, SUITE_DIR and SUITE_KIND read by tests/run_gnu_testsuite.sh."
+"tests/gnu_grep_testsuite/" = "Imported official GNU grep 3.12 tests, unmodified (see ORIGIN.md). Never edit."
+"tests/starter_baseline_passing.txt" = "Starter cases that must not regress. Only grows, in the PR that makes a case pass."
+"tests/gnu_baseline_passing.txt" = "GNU tests that pass for the right reason and must not regress. Only grows, in the PR that makes a test pass."
+"check.sh" = "The [tests] command Honeypot runs: cargo test, clippy -D warnings, release build, GNU self-check, starter harness and GNU suite against the baselines. Protected."
+"Containerfile" = "Check image: Rust 1.100.0 plus GNU grep 3.12 built from its checksummed tarball as the reference. Protected."
+"SCOREBOARD.md" = "Append-only score history written automatically after merges to main. Protected."
+"ORIGIN.md" = "Provenance and checksum of the imported GNU grep 3.12 tests. Protected."
+"README.md" = "Project overview, build steps and license."
+"AGENTS.md" = "Agent rules for this repo."
+".forgejo/" = "Ticket form (issue_template/ticket.yaml), issue template config and the PR template."
+"TICKET-EXAMPLE.md" = "How to write a 5-section ticket, with samples and the Wave 0, Wave 1, Wave 2 pattern."
+
+# [[coupled]]: files that must change together, plus the one-line rule that ties them.
+# Ticket writers copy the companion files into Allowed files and the rule into Coupled invariants.
+# When Honeypot catches a cross-file miss, add one [[coupled]] entry here so it is caught at the ticket.
+
+[[coupled]]
+files = ["src/main.rs", "src/regex.rs"]
+rule = "src/main.rs calls regex::compile, regex::is_match, regex::leftmost_longest and regex::leftmost_longest_from and reads re.warnings(), Warning::message() and the CompileError message and warnings fields, so a change to any of those signatures, visibility or error and warning text updates both files, and clippy stays clean under -D warnings."
+
+[[coupled]]
+files = ["src/main.rs", "src/help.txt"]
+rule = "Every flag src/main.rs accepts in parse_long and parse_short is listed in src/help.txt, and the help_lists_expected_flags_and_bug_address unit test in src/main.rs checks the help text."
+
+[[coupled]]
+files = ["src/main.rs", "src/version.txt"]
+rule = "src/version.txt is the exact GNU grep 3.12 --version output, and the version_matches_grep_3_12 unit test in src/main.rs checks it."
+
+[[coupled]]
+files = ["src/main.rs", "tests/cases/*.json", "tests/starter_baseline_passing.txt"]
+rule = "A CLI or output change in src/main.rs keeps every starter case in tests/cases/*.json passing, and a newly passing starter case is added to tests/starter_baseline_passing.txt only when a ticket names that file."
+
+[[coupled]]
+files = ["src/main.rs", "src/regex.rs", "tests/gnu_baseline_passing.txt"]
+rule = "Changes to matching or output never make a GNU test in tests/gnu_baseline_passing.txt fail, and a newly passing GNU test is added to that baseline only when a ticket names it."
+
+[[coupled]]
+files = ["tests/run_gnu_testsuite.sh", "tests/run_gnu_testsuite.py", "tests/suite.conf"]
+rule = "tests/run_gnu_testsuite.sh reads BIN_NAME, SUITE_DIR and SUITE_KIND from tests/suite.conf and hands the suite to tests/run_gnu_testsuite.py, so a change to one of these keeps the other two in step."
+
+[[coupled]]
+files = ["Containerfile", "ORIGIN.md"]
+rule = "The GNU_VERSION and GNU_SHA256 values in Containerfile match the version and SHA-256 recorded in ORIGIN.md for the imported GNU grep 3.12 tests."
+
 [publish]
 github = "bee-hive-oss/grep-rs"  # public mirror (fj-gh-sync)
 github_tests = true               # public ./check.sh also runs on GitHub for each PR (forgejo/pr-N)

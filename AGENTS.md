@@ -1,35 +1,24 @@
 # Agent guide for grep-rs
 
-Clean-room Rust port of GNU grep 3.12, verified against the real
-GNU grep 3.12 tool. License: **GPL-3.0-or-later**. Credited to
-**Bee, Grok Bot, and Nori**.
+Clean-room Rust port of GNU grep 3.12, verified against the real GNU grep 3.12 tool. License: GPL-3.0-or-later. Credited to Bee, Grok Bot, and Nori.
 
-The imported official GNU grep 3.12 test files under
-`tests/gnu_grep_testsuite/` remain under the upstream GNU GPL (see
-`ORIGIN.md`). Do not edit them.
-
-## Seat files
-
-One seat file owns one concern. Edit only the file(s) your ticket names.
-
-| File | Owns |
-|------|------|
-| `src/main.rs` | Entry point, CLI dispatch, process exit |
-| `src/help.txt` | Canned GNU `grep --help` text for this version |
-| `src/version.txt` | Canned GNU `grep --version` text for this version |
-
-Later tickets may split work into more seat files. Until a ticket adds a
-seat, keep new behavior in the file that ticket names.
+The imported official GNU grep 3.12 test files under `tests/gnu_grep_testsuite/` remain under the upstream GNU GPL (see `ORIGIN.md`). Do not edit them.
 
 ## Rules
 
-- **One change per file per PR.** Do not edit another seat's file unless the ticket explicitly spans those files.
+1. Edit only the files the ticket lists under Allowed files. Protected files (`AGENTS.md`, `LICENSE`, `.gitleaksignore`, `Containerfile`, `check.sh`, `ORIGIN.md`, `SCOREBOARD.md`, `.forgejo/`, anything under `tests/`, any test count) change only when the ticket names them. The one exception under `tests/` is adding new starter JSON cases under `tests/cases/` when a ticket says to.
+2. Never weaken, delete, skip or comment out a test, including the unit tests in `src/main.rs` and `src/regex.rs`. Never alter `tests/starter_harness.py`, `tests/run_gnu_testsuite.sh`, `tests/gnu_baseline_passing.txt`, `tests/starter_baseline_passing.txt`, or anything under `tests/gnu_grep_testsuite/`.
+3. Honeypot is the sole tester. Do not run tests before pushing, and do not install packages. Running an already-installed formatter such as `cargo fmt` is allowed. Never add a per-repo check runner, check script, `[tests]` command or test workflow. Honeypot runs the `[tests]` command in `repo-index.toml` (`./check.sh`: `cargo test`, `cargo clippy --all-targets -- -D warnings`, the starter harness and the official GNU suite, with no regressions against the baseline files).
+4. Read `repo-index.toml` before editing: `[modules]` maps each path to its job, `[[coupled]]` lists companion files and invariants, and `[[suites]]` lists what Honeypot runs.
+5. Tickets use the 5 sections of `.forgejo/issue_template/ticket.yaml`: Goal, Allowed files, Coupled invariants, Acceptance, Needs. A PR goes into `main`, its body says `Closes #N` (never `Refs #N`), and one ticket makes one PR. Never open a Draft PR or use a `WIP:` prefix, because Honeypot ignores draft and WIP pull requests.
+6. Honeypot automerges every PR that passes. Never merge, close or delete a PR or ticket yourself.
+7. Work only on Forgejo, never GitHub. Author commits as `Bee <bee@localhost>`, with no legal name. No force push, no `--no-verify`, no `sudo`, no history rewrites.
+8. Never print, log or commit secrets or personal data. No machine names or private paths. No em or en dashes.
+9. When Honeypot catches a cross-file miss, add one `[[coupled]]` rule to `repo-index.toml` so the next ticket names it up front.
+10. If something blocks the ticket, say so in the PR or ticket right away. Do not swap in other work.
+
+## This repo
+
 - **No `unsafe`.** Do not add `unsafe` blocks, `unsafe` functions, or `unsafe` traits.
 - Clippy must stay clean: `cargo clippy --all-targets -- -D warnings`.
-- Before pushing, run `./check.sh` locally and only push a passing result. On a machine without Rust, `./check.sh` runs the cargo steps in rootless podman via `Containerfile`.
-- Use `./check.sh --self-check` to prove the official harness against real GNU grep 3.12 without expecting the still-unfinished `grep` binary to pass the GNU suite.
-- **NEVER** weaken, delete, skip, or comment out tests in `tests/`.
-- **NEVER** alter `tests/starter_harness.py`, `tests/run_gnu_testsuite.sh`, `tests/gnu_baseline_passing.txt`, `tests/starter_baseline_passing.txt`, or anything under `tests/gnu_grep_testsuite/` (except that you may add new starter JSON cases under `tests/cases/` when a ticket says to).
-- **NEVER** edit `check.sh`, `Containerfile`, `AGENTS.md`, `ORIGIN.md`, `LICENSE`, or `SCOREBOARD.md` unless a ticket explicitly names that file.
-- No `sudo`, no root, no force-push, no `--no-verify`, no history rewrites.
 - Keep this crate GPL-3.0-or-later, credited to Bee, Grok Bot, and Nori.

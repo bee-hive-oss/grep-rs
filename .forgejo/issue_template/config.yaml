@@ -1,0 +1,2 @@
+# Issue template config for Forgejo. Tickets are filed with the Ticket form (ticket.yaml).
+blank_issues_enabled: false
