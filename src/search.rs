@@ -44,6 +44,20 @@ pub(crate) fn search_reader<R: Read>(
 ) -> io::Result<()> {
     // `-a` never looks at NULs. Binary and `-I` share the 96 KiB reader so a
     // NUL in a later buffer can still see lines already printed.
+    // `-m0` selects nothing and does not read the file. `-L` still prints the name.
+    if cfg.max_count == Some(0) {
+        let scan = Scan {
+            name,
+            show_name,
+            cfg,
+            compiled,
+            lineno: 0,
+            count: 0,
+            file_matched: false,
+            line_off: 0,
+        };
+        return finish_scan(&scan, out);
+    }
     if cfg.binary == BinaryMode::Text {
         search_by_line(name, show_name, reader, cfg, compiled, out, run)
     } else {
@@ -84,7 +98,7 @@ fn search_by_line<R: Read>(
             buf.pop();
         }
         if on_line(&mut scan, out, &mut ctx, run, &buf, raw_len)? == Step::Done {
-            return Ok(());
+            return finish_scan(&scan, out);
         }
     }
     finish_scan(&scan, out)
@@ -136,13 +150,13 @@ fn search_by_buffer<R: Read>(
             zap_nuls(&mut pending);
         }
         if emit_ready_lines(&mut pending, &mut scan, out, &mut ctx, run)? == Step::Done {
-            return Ok(());
+            return finish_scan(&scan, out);
         }
     }
     if !pending.is_empty() {
         let raw_len = pending.len() as u64;
         if on_line(&mut scan, out, &mut ctx, run, &pending, raw_len)? == Step::Done {
-            return Ok(());
+            return finish_scan(&scan, out);
         }
     }
     finish_scan(&scan, out)
@@ -198,11 +212,26 @@ fn on_line(
     scan.lineno += 1;
     let lineno = scan.lineno;
     let selected = line_selected(buf, scan.cfg, scan.compiled);
+    let limit = scan.cfg.max_count;
+    let budget_left = limit.is_none_or(|n| scan.count < n);
+    let trailing = ctx.as_ref().is_some_and(|c| c.pending_after > 0);
+    // Past `-m NUM`, only a still-open `-A` window may print, and those lines
+    // are context rather than more selected lines.
+    if limit.is_some() && !budget_left && !trailing {
+        return Ok(Step::Done);
+    }
     if let Some(ctx) = ctx.as_mut() {
-        if selected {
+        let show_selected = selected && budget_left;
+        if show_selected {
             run.matched = true;
+            if limit.is_some() {
+                scan.count += 1;
+            }
         }
-        ctx.observe(out.stdout, buf, lineno, start, selected, scan.compiled)?;
+        ctx.observe(out.stdout, buf, lineno, start, show_selected, scan.compiled)?;
+        if limit.is_some_and(|n| scan.count >= n) && ctx.pending_after == 0 {
+            return Ok(Step::Done);
+        }
         return Ok(Step::Continue);
     }
     if !selected {
@@ -222,6 +251,9 @@ fn on_line(
         return Ok(Step::Done);
     }
     if scan.cfg.count {
+        if limit.is_some_and(|n| scan.count >= n) {
+            return Ok(Step::Done);
+        }
         return Ok(Step::Continue);
     }
     if scan.cfg.only_matching {
@@ -256,6 +288,9 @@ fn on_line(
             },
             buf,
         )?;
+    }
+    if limit.is_some_and(|n| scan.count >= n) {
+        return Ok(Step::Done);
     }
     Ok(Step::Continue)
 }
@@ -295,6 +330,10 @@ fn finish_scan(scan: &Scan<'_>, out: &mut SearchOut<'_>) -> io::Result<()> {
         return Ok(());
     }
     if scan.cfg.count {
+        // `-m0 -c` prints nothing, not `0`.
+        if scan.cfg.max_count == Some(0) {
+            return Ok(());
+        }
         write_count(
             out.stdout,
             scan.name,
@@ -697,22 +736,229 @@ fn literal_contains(hay: &[u8], pat: &[u8], ignore_case: bool) -> bool {
     })
 }
 
-/// Wave 1 hook. `-m` is still an unrecognized option and does not take a value.
-pub(crate) fn parse_max_count_short(
-    ps: &mut crate::cli::Parse<'_>,
-    _arg: &str,
-    _inline: Option<&str>,
-    stderr: &mut dyn std::io::Write,
-) -> Result<(), i32> {
-    Err(crate::cli::bad_opt(ps.name, "-m", stderr))
+fn attached_after(arg: &str, flag: char) -> &str {
+    match arg.find(flag) {
+        Some(i) => &arg[i + flag.len_utf8()..],
+        None => "",
+    }
 }
 
-/// Wave 1 hook. `--max-count` is still an unrecognized option.
-pub(crate) fn parse_max_count_long(
+/// `Ok(None)` means no limit: a negative value, or a magnitude that does not fit in `u64`.
+fn parse_max_count(raw: &str) -> Result<Option<u64>, ()> {
+    if raw.is_empty() {
+        return Err(());
+    }
+    let (neg, digits) = if let Some(rest) = raw.strip_prefix('+') {
+        (false, rest)
+    } else if let Some(rest) = raw.strip_prefix('-') {
+        (true, rest)
+    } else {
+        (false, raw)
+    };
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(());
+    }
+    let value = match digits.parse::<u64>() {
+        Ok(n) => n,
+        Err(_) => return Ok(None),
+    };
+    if neg && value != 0 {
+        Ok(None)
+    } else {
+        Ok(Some(value))
+    }
+}
+
+fn set_max_count(
+    ps: &mut crate::cli::Parse<'_>,
+    raw: &str,
+    stderr: &mut dyn Write,
+) -> Result<(), i32> {
+    match parse_max_count(raw) {
+        Ok(limit) => {
+            ps.cfg.max_count = limit;
+            Ok(())
+        }
+        Err(()) => {
+            let name = ps.name;
+            let _ = writeln!(stderr, "{name}: invalid max count");
+            Err(2)
+        }
+    }
+}
+
+pub(crate) fn parse_max_count_short(
     ps: &mut crate::cli::Parse<'_>,
     arg: &str,
     _inline: Option<&str>,
-    stderr: &mut dyn std::io::Write,
+    stderr: &mut dyn Write,
 ) -> Result<(), i32> {
-    Err(crate::cli::bad_opt(ps.name, arg, stderr))
+    let rest = attached_after(arg, 'm');
+    let raw = if rest.is_empty() {
+        crate::cli::need_val(None, ps, "m", stderr)?
+    } else {
+        rest.to_string()
+    };
+    set_max_count(ps, &raw, stderr)
+}
+
+pub(crate) fn parse_max_count_long(
+    ps: &mut crate::cli::Parse<'_>,
+    _arg: &str,
+    inline: Option<&str>,
+    stderr: &mut dyn Write,
+) -> Result<(), i32> {
+    let raw = if let Some(v) = inline {
+        v.to_string()
+    } else if ps.i + 1 >= ps.args.len() {
+        let name = ps.name;
+        let _ = writeln!(stderr, "{name}: option '--max-count' requires an argument");
+        let _ = crate::cli::usage(ps.name, stderr);
+        return Err(2);
+    } else {
+        ps.i += 1;
+        ps.args[ps.i].clone()
+    };
+    set_max_count(ps, &raw, stderr)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Cursor;
+
+    fn run(args: &[&str], stdin: &[u8]) -> (i32, Vec<u8>, Vec<u8>) {
+        let owned: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
+        let mut input = Cursor::new(stdin);
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = crate::cli::drive(&owned, &mut input, &mut out, &mut err);
+        (code, out, err)
+    }
+
+    const LINES: &[u8] = b"a\nb\na\nc\na\n";
+
+    #[test]
+    fn max_count_stops_after_n_selected_lines() {
+        let (code, out, err) = run(&["grep", "-m2", "a"], LINES);
+        assert_eq!(code, 0);
+        assert_eq!(out, b"a\na\n");
+        assert!(err.is_empty());
+    }
+
+    #[test]
+    fn max_count_zero_prints_nothing_and_exits_1() {
+        let (code, out, err) = run(&["grep", "-m0", "a"], LINES);
+        assert_eq!(code, 1);
+        assert!(out.is_empty());
+        assert!(err.is_empty());
+
+        let (code, out, err) = run(&["grep", "-m0", "-c", "a"], LINES);
+        assert_eq!(code, 1);
+        assert!(out.is_empty(), "{out:?}");
+        assert!(err.is_empty());
+
+        let (code, out, err) = run(&["grep", "-m0", "-l", "a"], LINES);
+        assert_eq!(code, 1);
+        assert!(out.is_empty());
+        assert!(err.is_empty());
+
+        let (code, out, err) = run(&["grep", "-m0", "-L", "a"], LINES);
+        assert_eq!(code, 1);
+        assert_eq!(out, b"(standard input)\n");
+        assert!(err.is_empty());
+    }
+
+    #[test]
+    fn max_count_limits_count_output() {
+        let (code, out, err) = run(&["grep", "-m1", "-c", "a"], LINES);
+        assert_eq!(code, 0);
+        assert_eq!(out, b"1\n");
+        assert!(err.is_empty());
+        let (code, out, err) = run(&["grep", "-m2", "-c", "a"], LINES);
+        assert_eq!(code, 0);
+        assert_eq!(out, b"2\n");
+        assert!(err.is_empty());
+    }
+
+    #[test]
+    fn max_count_is_per_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "grep-rs-max-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("f");
+        let sub = dir.join("d");
+        std::fs::create_dir_all(&sub).unwrap();
+        let f1 = sub.join("f1");
+        std::fs::write(&f, b"a\nb\na\n").unwrap();
+        std::fs::write(&f1, b"a\nx\n").unwrap();
+        let fs_ = f.display().to_string();
+        let f1s = f1.display().to_string();
+        let (code, out, err) = run(&["grep", "-m1", "a", &fs_, &f1s], b"");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(code, 0);
+        assert!(err.is_empty(), "{err:?}");
+        assert_eq!(out, format!("{fs_}:a\n{f1s}:a\n").into_bytes());
+    }
+
+    #[test]
+    fn max_count_keeps_trailing_context() {
+        let (code, out, err) = run(&["grep", "-m1", "-A1", "a"], LINES);
+        assert_eq!(code, 0);
+        assert_eq!(out, b"a\nb\n");
+        assert!(err.is_empty());
+    }
+
+    #[test]
+    fn max_count_negative_means_no_limit() {
+        let (code, out, err) = run(&["grep", "-m", "-1", "a"], LINES);
+        assert_eq!(code, 0);
+        assert_eq!(out, b"a\na\na\n");
+        assert!(err.is_empty());
+    }
+
+    #[test]
+    fn max_count_invalid_value_errors() {
+        for args in [vec!["grep", "-m", "x"], vec!["grep", "-m", "1x"]] {
+            let (code, out, err) = run(&args, LINES);
+            assert_eq!(code, 2, "{args:?}");
+            assert!(out.is_empty(), "{args:?}");
+            assert_eq!(err, b"grep: invalid max count\n", "{args:?}");
+        }
+    }
+
+    #[test]
+    fn max_count_missing_argument_errors() {
+        let (code, out, err) = run(&["grep", "-m"], b"");
+        assert_eq!(code, 2);
+        assert!(out.is_empty());
+        assert_eq!(
+            err,
+            b"grep: option requires an argument -- 'm'\n\
+Usage: grep [OPTION]... PATTERNS [FILE]...\n\
+Try 'grep --help' for more information.\n"
+        );
+        let (code, out, err) = run(&["grep", "--max-count"], b"");
+        assert_eq!(code, 2);
+        assert!(out.is_empty());
+        assert_eq!(
+            err,
+            b"grep: option '--max-count' requires an argument\n\
+Usage: grep [OPTION]... PATTERNS [FILE]...\n\
+Try 'grep --help' for more information.\n"
+        );
+    }
+
+    #[test]
+    fn max_count_last_option_wins() {
+        let (code, out, err) = run(&["grep", "-m1", "--max-count=2", "a"], LINES);
+        assert_eq!(code, 0);
+        assert_eq!(out, b"a\na\n");
+        assert!(err.is_empty());
+    }
 }
