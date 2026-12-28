@@ -38,6 +38,20 @@ struct Pat {
     from_file: Option<(String, u32)>,
 }
 
+/// What to do once a read buffer contains a NUL.
+///
+/// GNU grep 3.12 inspects each 96 KiB read, not the whole file at once.
+/// A NUL in a later buffer leaves earlier lines already printed.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BinaryMode {
+    /// Print `binary file matches` on stderr and stop after one selected line.
+    Binary,
+    /// `-a` / `--text` / `--binary-files=text`.
+    Text,
+    /// `-I` / `--binary-files=without-match`. This file adds no match.
+    WithoutMatch,
+}
+
 struct Cfg {
     /// Each pattern is matched on its own. Joining `-f` patterns into one
     /// alternation is quadratic in the pattern count (GNU grep bug 82134).
@@ -79,6 +93,8 @@ struct Cfg {
     after: u64,
     /// Separator between non-adjacent context groups. `None` suppresses it.
     group_sep: Option<Vec<u8>>,
+    /// `-a`, `-I`, `--binary-files`. The default prints the binary-file message.
+    binary: BinaryMode,
 }
 
 struct Run {
@@ -196,6 +212,7 @@ fn parse_args(
         before: 0,
         after: 0,
         group_sep: Some(b"--".to_vec()),
+        binary: BinaryMode::Binary,
     };
     let mut ps = Parse {
         args,
@@ -362,6 +379,20 @@ fn parse_long(
             ps.cfg.files_with_matches = false;
         }
         "--null" => ps.cfg.null_names = true,
+        "--text" => ps.cfg.binary = BinaryMode::Text,
+        "--binary-files" => {
+            let v = need_binary_files(inline, ps, stderr)?;
+            ps.cfg.binary = match v.as_str() {
+                "binary" => BinaryMode::Binary,
+                "text" => BinaryMode::Text,
+                "without-match" => BinaryMode::WithoutMatch,
+                _ => {
+                    let name = ps.name;
+                    let _ = writeln!(stderr, "{name}: unknown binary-files type");
+                    return Err(2);
+                }
+            };
+        }
         _ => return Err(bad_opt(ps.name, a, stderr)),
     }
     Ok(())
@@ -415,6 +446,8 @@ fn parse_short(
                 ps.cfg.files_with_matches = false;
             }
             'Z' => ps.cfg.null_names = true,
+            'a' => ps.cfg.binary = BinaryMode::Text,
+            'I' => ps.cfg.binary = BinaryMode::WithoutMatch,
             'A' => {
                 let v = short_val(&chars, k, ps, "A", stderr)?;
                 ps.ctx_after = Some(context_num(ps.name, &v, stderr)?);
@@ -491,6 +524,28 @@ fn need_val(
             stderr,
             "{}: option requires an argument -- '{opt}'",
             ps.name
+        );
+        let _ = usage(ps.name, stderr);
+        return Err(2);
+    }
+    ps.i += 1;
+    Ok(ps.args[ps.i].clone())
+}
+
+/// GNU's missing-argument text for this option is not the short-option form.
+fn need_binary_files(
+    inline: Option<String>,
+    ps: &mut Parse<'_>,
+    stderr: &mut dyn Write,
+) -> Result<String, i32> {
+    if let Some(v) = inline {
+        return Ok(v);
+    }
+    if ps.i + 1 >= ps.args.len() {
+        let name = ps.name;
+        let _ = writeln!(
+            stderr,
+            "{name}: option '--binary-files' requires an argument"
         );
         let _ = usage(ps.name, stderr);
         return Err(2);
@@ -665,14 +720,20 @@ fn visit(job: &mut Job<'_>, path: &Path, command_line: bool, show_name: bool) {
     }
     if path.as_os_str() == "-" {
         let label = "(standard input)";
-        let stdin = &mut *job.stdin;
+        let cfg = job.cfg;
+        let compiled = job.compiled;
+        let name = job.name;
         let result = search_reader(
             label,
             show_name,
-            stdin,
-            job.cfg,
-            job.compiled,
-            job.stdout,
+            &mut *job.stdin,
+            cfg,
+            compiled,
+            &mut SearchOut {
+                prog: name,
+                stdout: &mut *job.stdout,
+                stderr: &mut *job.stderr,
+            },
             job.run,
         );
         if let Err(err) = result {
@@ -745,13 +806,20 @@ fn visit(job: &mut Job<'_>, path: &Path, command_line: bool, show_name: bool) {
     }
     match File::open(path) {
         Ok(file) => {
+            let cfg = job.cfg;
+            let compiled = job.compiled;
+            let name = job.name;
             if let Err(err) = search_reader(
                 &shown,
                 show_name,
                 file,
-                job.cfg,
-                job.compiled,
-                job.stdout,
+                cfg,
+                compiled,
+                &mut SearchOut {
+                    prog: name,
+                    stdout: &mut *job.stdout,
+                    stderr: &mut *job.stderr,
+                },
                 job.run,
             ) {
                 report_io(job.name, &shown, &err, job.cfg.no_messages, job.stderr);
@@ -765,140 +833,378 @@ fn visit(job: &mut Job<'_>, path: &Path, command_line: bool, show_name: bool) {
     }
 }
 
+/// GNU `GOOD_READSIZE_MIN`. Each buffer is checked for a NUL on its own.
+const GOOD_READ: usize = 96 * 1024;
+
+struct SearchOut<'a> {
+    prog: &'a str,
+    stdout: &'a mut dyn Write,
+    stderr: &'a mut dyn Write,
+}
+
+struct Scan<'a> {
+    name: &'a str,
+    show_name: bool,
+    cfg: &'a Cfg,
+    compiled: &'a [regex::Regex],
+    lineno: u64,
+    count: u64,
+    file_matched: bool,
+    line_off: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Step {
+    Continue,
+    Done,
+}
+
 fn search_reader<R: Read>(
     name: &str,
     show_name: bool,
     reader: R,
     cfg: &Cfg,
     compiled: &[regex::Regex],
-    stdout: &mut dyn Write,
+    out: &mut SearchOut<'_>,
+    run: &mut Run,
+) -> io::Result<()> {
+    // `-a` never looks at NULs. Binary and `-I` share the 96 KiB reader so a
+    // NUL in a later buffer can still see lines already printed.
+    if cfg.binary == BinaryMode::Text {
+        search_by_line(name, show_name, reader, cfg, compiled, out, run)
+    } else {
+        search_by_buffer(name, show_name, reader, cfg, compiled, out, run)
+    }
+}
+
+fn search_by_line<R: Read>(
+    name: &str,
+    show_name: bool,
+    reader: R,
+    cfg: &Cfg,
+    compiled: &[regex::Regex],
+    out: &mut SearchOut<'_>,
     run: &mut Run,
 ) -> io::Result<()> {
     let mut reader = BufReader::new(reader);
     let mut buf = Vec::new();
-    let mut lineno = 0u64;
-    let mut count = 0u64;
-    let mut file_matched = false;
-    let mut line_off = 0u64;
-    let track_context = cfg.context
-        && !cfg.count
-        && !cfg.quiet
-        && !cfg.files_with_matches
-        && !cfg.files_without_match;
-    if track_context {
-        let mut ctx = CtxOut {
-            stdout,
-            name,
-            show_name,
-            cfg,
-            ring: VecDeque::new(),
-            pending_after: 0,
-            emitted: false,
-            last_lineno: 0,
-        };
-        loop {
-            buf.clear();
-            let n = reader.read_until(b'\n', &mut buf)?;
-            if n == 0 {
-                break;
-            }
-            let start = line_off;
-            line_off += n as u64;
-            lineno += 1;
-            if buf.last() == Some(&b'\n') {
-                buf.pop();
-            }
-            let selected = line_selected(&buf, cfg, compiled);
-            if selected {
-                run.matched = true;
-            }
-            ctx.observe(&buf, lineno, start, selected, compiled)?;
-        }
-        return Ok(());
-    }
+    let mut scan = Scan {
+        name,
+        show_name,
+        cfg,
+        compiled,
+        lineno: 0,
+        count: 0,
+        file_matched: false,
+        line_off: 0,
+    };
+    let mut ctx = make_ctx(name, show_name, cfg);
     loop {
         buf.clear();
         let n = reader.read_until(b'\n', &mut buf)?;
         if n == 0 {
             break;
         }
-        let start = line_off;
-        line_off += n as u64;
-        lineno += 1;
+        let raw_len = n as u64;
         if buf.last() == Some(&b'\n') {
             buf.pop();
         }
-        if !line_selected(&buf, cfg, compiled) {
-            continue;
-        }
-        run.matched = true;
-        file_matched = true;
-        count += 1;
-        if cfg.quiet {
+        if on_line(&mut scan, out, &mut ctx, run, &buf, raw_len)? == Step::Done {
             return Ok(());
         }
-        if cfg.files_with_matches {
-            write_filename(stdout, name, cfg.null_names)?;
-            return Ok(());
+    }
+    finish_scan(&scan, out)
+}
+
+fn search_by_buffer<R: Read>(
+    name: &str,
+    show_name: bool,
+    mut reader: R,
+    cfg: &Cfg,
+    compiled: &[regex::Regex],
+    out: &mut SearchOut<'_>,
+    run: &mut Run,
+) -> io::Result<()> {
+    let matched_before = run.matched;
+    let mut pending = Vec::new();
+    let mut chunk = vec![0u8; GOOD_READ];
+    let mut scan = Scan {
+        name,
+        show_name,
+        cfg,
+        compiled,
+        lineno: 0,
+        count: 0,
+        file_matched: false,
+        line_off: 0,
+    };
+    let mut ctx = make_ctx(name, show_name, cfg);
+    // After the first NUL, GNU's `zap_nuls` turns each NUL into a newline
+    // before matching, so `^a$` hits the byte before the NUL and `-c .`
+    // counts the pieces. `-a` never reaches this reader.
+    let mut zapping = false;
+    loop {
+        let n = reader.read(&mut chunk)?;
+        if n == 0 {
+            break;
         }
-        if cfg.files_without_match {
-            return Ok(());
-        }
-        if cfg.count {
-            continue;
-        }
-        if cfg.only_matching {
-            // `-o -v` selects lines but prints nothing. Exit status still follows.
-            if !cfg.invert {
-                write_only_matches(
-                    stdout,
-                    cfg,
-                    compiled,
-                    &LineHead {
-                        name,
-                        show_name,
-                        lineno: cfg.line_number.then_some(lineno),
-                        byte_off: None,
-                        selected: true,
-                        null_names: cfg.null_names,
-                    },
-                    start,
-                    &buf,
-                )?;
+        pending.extend_from_slice(&chunk[..n]);
+        if !zapping && pending.contains(&0) {
+            if cfg.binary == BinaryMode::WithoutMatch {
+                return finish_without_match(cfg, name, show_name, out, run, matched_before);
             }
-        } else {
-            write_line(
-                stdout,
+            zapping = true;
+            if !reports_without_lines(cfg) {
+                return scan_suppressed(&mut reader, &mut pending, cfg, compiled, out, run, name);
+            }
+        }
+        if zapping {
+            zap_nuls(&mut pending);
+        }
+        if emit_ready_lines(&mut pending, &mut scan, out, &mut ctx, run)? == Step::Done {
+            return Ok(());
+        }
+    }
+    if !pending.is_empty() {
+        let raw_len = pending.len() as u64;
+        if on_line(&mut scan, out, &mut ctx, run, &pending, raw_len)? == Step::Done {
+            return Ok(());
+        }
+    }
+    finish_scan(&scan, out)
+}
+
+fn make_ctx<'a>(name: &'a str, show_name: bool, cfg: &'a Cfg) -> Option<CtxOut<'a>> {
+    if !(cfg.context
+        && !cfg.count
+        && !cfg.quiet
+        && !cfg.files_with_matches
+        && !cfg.files_without_match)
+    {
+        return None;
+    }
+    Some(CtxOut {
+        name,
+        show_name,
+        cfg,
+        ring: VecDeque::new(),
+        pending_after: 0,
+        emitted: false,
+        last_lineno: 0,
+    })
+}
+
+/// `-c`, `-q`, `-l`, and `-L` report matches and do not print the binary message.
+fn reports_without_lines(cfg: &Cfg) -> bool {
+    cfg.quiet || cfg.count || cfg.files_with_matches || cfg.files_without_match
+}
+
+fn zap_nuls(buf: &mut [u8]) {
+    for b in buf {
+        if *b == 0 {
+            *b = b'\n';
+        }
+    }
+}
+
+fn binary_message(out: &mut SearchOut<'_>, name: &str) {
+    let _ = writeln!(out.stderr, "{}: {name}: binary file matches", out.prog);
+}
+
+fn on_line(
+    scan: &mut Scan<'_>,
+    out: &mut SearchOut<'_>,
+    ctx: &mut Option<CtxOut<'_>>,
+    run: &mut Run,
+    buf: &[u8],
+    raw_len: u64,
+) -> io::Result<Step> {
+    let start = scan.line_off;
+    scan.line_off += raw_len;
+    scan.lineno += 1;
+    let lineno = scan.lineno;
+    let selected = line_selected(buf, scan.cfg, scan.compiled);
+    if let Some(ctx) = ctx.as_mut() {
+        if selected {
+            run.matched = true;
+        }
+        ctx.observe(out.stdout, buf, lineno, start, selected, scan.compiled)?;
+        return Ok(Step::Continue);
+    }
+    if !selected {
+        return Ok(Step::Continue);
+    }
+    run.matched = true;
+    scan.file_matched = true;
+    scan.count += 1;
+    if scan.cfg.quiet {
+        return Ok(Step::Done);
+    }
+    if scan.cfg.files_with_matches {
+        write_filename(out.stdout, scan.name, scan.cfg.null_names)?;
+        return Ok(Step::Done);
+    }
+    if scan.cfg.files_without_match {
+        return Ok(Step::Done);
+    }
+    if scan.cfg.count {
+        return Ok(Step::Continue);
+    }
+    if scan.cfg.only_matching {
+        // `-o -v` selects lines but prints nothing. Exit status still follows.
+        if !scan.cfg.invert {
+            write_only_matches(
+                out.stdout,
+                scan.cfg,
+                scan.compiled,
                 &LineHead {
-                    name,
-                    show_name,
-                    lineno: cfg.line_number.then_some(lineno),
-                    byte_off: cfg.byte_offset.then_some(start),
+                    name: scan.name,
+                    show_name: scan.show_name,
+                    lineno: scan.cfg.line_number.then_some(lineno),
+                    byte_off: None,
                     selected: true,
-                    null_names: cfg.null_names,
+                    null_names: scan.cfg.null_names,
                 },
-                &buf,
+                start,
+                buf,
             )?;
         }
+    } else {
+        write_line(
+            out.stdout,
+            &LineHead {
+                name: scan.name,
+                show_name: scan.show_name,
+                lineno: scan.cfg.line_number.then_some(lineno),
+                byte_off: scan.cfg.byte_offset.then_some(start),
+                selected: true,
+                null_names: scan.cfg.null_names,
+            },
+            buf,
+        )?;
     }
-    if cfg.quiet {
+    Ok(Step::Continue)
+}
+
+fn emit_ready_lines(
+    pending: &mut Vec<u8>,
+    scan: &mut Scan<'_>,
+    out: &mut SearchOut<'_>,
+    ctx: &mut Option<CtxOut<'_>>,
+    run: &mut Run,
+) -> io::Result<Step> {
+    let mut start = 0;
+    while let Some(rel) = pending[start..].iter().position(|&b| b == b'\n') {
+        let nl = start + rel;
+        let raw_len = (nl - start + 1) as u64;
+        let step = on_line(scan, out, ctx, run, &pending[start..nl], raw_len)?;
+        start = nl + 1;
+        if step == Step::Done {
+            return Ok(Step::Done);
+        }
+    }
+    if start > 0 {
+        pending.drain(..start);
+    }
+    Ok(Step::Continue)
+}
+
+fn finish_scan(scan: &Scan<'_>, out: &mut SearchOut<'_>) -> io::Result<()> {
+    if scan.cfg.quiet {
         return Ok(());
     }
-    if cfg.files_without_match && !file_matched {
-        write_filename(stdout, name, cfg.null_names)?;
+    if scan.cfg.files_without_match && !scan.file_matched {
+        write_filename(out.stdout, scan.name, scan.cfg.null_names)?;
         return Ok(());
     }
-    if cfg.files_with_matches {
+    if scan.cfg.files_with_matches {
+        return Ok(());
+    }
+    if scan.cfg.count {
+        write_count(
+            out.stdout,
+            scan.name,
+            scan.show_name,
+            scan.cfg.null_names,
+            scan.count,
+        )?;
+    }
+    Ok(())
+}
+
+/// `-I` saw a NUL. Lines already printed stay. This file adds no match.
+fn finish_without_match(
+    cfg: &Cfg,
+    name: &str,
+    show_name: bool,
+    out: &mut SearchOut<'_>,
+    run: &mut Run,
+    matched_before: bool,
+) -> io::Result<()> {
+    run.matched = matched_before;
+    if cfg.quiet || cfg.files_with_matches {
+        return Ok(());
+    }
+    if cfg.files_without_match {
+        write_filename(out.stdout, name, cfg.null_names)?;
         return Ok(());
     }
     if cfg.count {
-        if show_name {
-            write_name_prefix(stdout, name, cfg.null_names)?;
-            writeln!(stdout, "{count}")?;
-        } else {
-            writeln!(stdout, "{count}")?;
-        }
+        write_count(out.stdout, name, show_name, cfg.null_names, 0)?;
     }
+    Ok(())
+}
+
+/// A selected line in this buffer or after it prints the binary message once.
+/// Nothing from the buffer is written to stdout.
+fn scan_suppressed<R: Read>(
+    reader: &mut R,
+    pending: &mut Vec<u8>,
+    cfg: &Cfg,
+    compiled: &[regex::Regex],
+    out: &mut SearchOut<'_>,
+    run: &mut Run,
+    name: &str,
+) -> io::Result<()> {
+    let mut chunk = vec![0u8; GOOD_READ];
+    loop {
+        zap_nuls(pending);
+        let mut i = 0;
+        while let Some(rel) = pending[i..].iter().position(|&b| b == b'\n') {
+            let nl = i + rel;
+            if line_selected(&pending[i..nl], cfg, compiled) {
+                binary_message(out, name);
+                run.matched = true;
+                return Ok(());
+            }
+            i = nl + 1;
+        }
+        if i > 0 {
+            pending.drain(..i);
+        }
+        let n = reader.read(&mut chunk)?;
+        if n == 0 {
+            if !pending.is_empty() && line_selected(pending, cfg, compiled) {
+                binary_message(out, name);
+                run.matched = true;
+            }
+            return Ok(());
+        }
+        pending.extend_from_slice(&chunk[..n]);
+    }
+}
+
+fn write_count(
+    stdout: &mut dyn Write,
+    name: &str,
+    show_name: bool,
+    null_names: bool,
+    count: u64,
+) -> io::Result<()> {
+    if show_name {
+        write_name_prefix(stdout, name, null_names)?;
+    }
+    writeln!(stdout, "{count}")?;
     Ok(())
 }
 
@@ -986,7 +1292,6 @@ struct Held {
 /// One file's context window. The ring keeps at most `-B` unseen lines, so a
 /// huge `-B` stays bounded by the lines actually read.
 struct CtxOut<'a> {
-    stdout: &'a mut dyn Write,
     name: &'a str,
     show_name: bool,
     cfg: &'a Cfg,
@@ -999,6 +1304,7 @@ struct CtxOut<'a> {
 impl CtxOut<'_> {
     fn observe(
         &mut self,
+        stdout: &mut dyn Write,
         buf: &[u8],
         lineno: u64,
         start: u64,
@@ -1008,17 +1314,17 @@ impl CtxOut<'_> {
         if selected {
             let first = self.ring.front().map(|held| held.lineno).unwrap_or(lineno);
             if self.emitted && first > self.last_lineno.saturating_add(1) {
-                self.separator()?;
+                self.separator(stdout)?;
             }
             while let Some(held) = self.ring.pop_front() {
-                self.emit(&held.buf, held.lineno, held.start, false, compiled)?;
+                self.emit(stdout, &held.buf, held.lineno, held.start, false, compiled)?;
             }
-            self.emit(buf, lineno, start, true, compiled)?;
+            self.emit(stdout, buf, lineno, start, true, compiled)?;
             self.pending_after = self.cfg.after;
             return Ok(());
         }
         if self.pending_after > 0 {
-            self.emit(buf, lineno, start, false, compiled)?;
+            self.emit(stdout, buf, lineno, start, false, compiled)?;
             self.pending_after -= 1;
             return Ok(());
         }
@@ -1035,16 +1341,17 @@ impl CtxOut<'_> {
         Ok(())
     }
 
-    fn separator(&mut self) -> io::Result<()> {
+    fn separator(&mut self, stdout: &mut dyn Write) -> io::Result<()> {
         if let Some(sep) = &self.cfg.group_sep {
-            self.stdout.write_all(sep)?;
-            self.stdout.write_all(b"\n")?;
+            stdout.write_all(sep)?;
+            stdout.write_all(b"\n")?;
         }
         Ok(())
     }
 
     fn emit(
         &mut self,
+        stdout: &mut dyn Write,
         buf: &[u8],
         lineno: u64,
         start: u64,
@@ -1056,7 +1363,7 @@ impl CtxOut<'_> {
         if self.cfg.only_matching {
             if selected && !self.cfg.invert {
                 write_only_matches(
-                    self.stdout,
+                    stdout,
                     self.cfg,
                     compiled,
                     &LineHead {
@@ -1074,7 +1381,7 @@ impl CtxOut<'_> {
             return Ok(());
         }
         write_line(
-            self.stdout,
+            stdout,
             &LineHead {
                 name: self.name,
                 show_name: self.show_name,
@@ -1589,6 +1896,26 @@ mod tests {
         )
     }
 
+    fn run_grep_bytes(args: &[&str], stdin: &[u8]) -> (i32, Vec<u8>, Vec<u8>) {
+        let owned: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
+        let mut input = Cursor::new(stdin);
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = drive(&owned, &mut input, &mut out, &mut err);
+        (code, out, err)
+    }
+
+    fn assert_grep(args: &[&str], stdin: &[u8], code: i32, out: &[u8], err: &[u8]) {
+        let (got_code, got_out, got_err) = run_grep_bytes(args, stdin);
+        assert_eq!(
+            (got_code, got_out.as_slice(), got_err.as_slice()),
+            (code, out, err),
+            "args {args:?}\nstdout {}\nstderr {}",
+            String::from_utf8_lossy(&got_out),
+            String::from_utf8_lossy(&got_err)
+        );
+    }
+
     struct Scratch(PathBuf);
 
     impl Scratch {
@@ -2092,5 +2419,166 @@ mod tests {
         assert_eq!(code, 0);
         assert_eq!(err, "");
         assert_eq!(out, format!("{path}-2-b\n{path}:3:c\n"));
+    }
+
+    #[test]
+    fn binary_files_follow_gnu() {
+        let sample = b"a\0b\nfoo\n";
+        let msg = b"grep: (standard input): binary file matches\n";
+        assert_grep(&["grep", "foo"], sample, 0, b"", msg);
+        assert_grep(&["grep", "a"], sample, 0, b"", msg);
+        assert_grep(&["grep", "-a", "a"], sample, 0, b"a\0b\n", b"");
+        assert_grep(&["grep", "--text", "a"], sample, 0, b"a\0b\n", b"");
+        assert_grep(&["grep", "-c", "a"], sample, 0, b"1\n", b"");
+        assert_grep(&["grep", "-I", "a"], sample, 1, b"", b"");
+        assert_grep(&["grep", "--binary-files=text", "foo"], sample, 0, b"foo\n", b"");
+        assert_grep(
+            &["grep", "--binary-files", "text", "foo"],
+            sample,
+            0,
+            b"foo\n",
+            b"",
+        );
+        assert_grep(&["grep", "--binary-files=without-match", "foo"], sample, 1, b"", b"");
+        assert_grep(&["grep", "--binary-files=binary", "foo"], sample, 0, b"", msg);
+        assert_grep(
+            &["grep", "--binary-files=bogus", "foo"],
+            sample,
+            2,
+            b"",
+            b"grep: unknown binary-files type\n",
+        );
+        assert_grep(
+            &["grep", "--binary-files=", "foo"],
+            sample,
+            2,
+            b"",
+            b"grep: unknown binary-files type\n",
+        );
+        assert_grep(
+            &["grep", "--binary-files"],
+            sample,
+            2,
+            b"",
+            b"grep: option '--binary-files' requires an argument\n\
+Usage: grep [OPTION]... PATTERNS [FILE]...\n\
+Try 'grep --help' for more information.\n",
+        );
+        assert_grep(&["grep", "-q", "a"], sample, 0, b"", b"");
+        assert_grep(&["grep", "-l", "a"], sample, 0, b"(standard input)\n", b"");
+        assert_grep(&["grep", "-L", "a"], sample, 0, b"", b"");
+        assert_grep(&["grep", "-L", "zzz"], sample, 1, b"(standard input)\n", b"");
+        assert_grep(&["grep", "zzz"], sample, 1, b"", b"");
+        assert_grep(&["grep", "-s", "a"], sample, 0, b"", msg);
+        assert_grep(&["grep", "a"], b"a\0", 0, b"", msg);
+        assert_grep(&["grep", "-H", "foo"], sample, 0, b"", msg);
+        assert_grep(&["grep", "-h", "foo"], sample, 0, b"", msg);
+        assert_grep(&["grep", "-nH", "foo"], sample, 0, b"", msg);
+        assert_grep(&["grep", "-aI", "a"], sample, 1, b"", b"");
+        assert_grep(&["grep", "-Ia", "a"], sample, 0, b"a\0b\n", b"");
+        assert_grep(
+            &["grep", "--text", "--binary-files=without-match", "a"],
+            sample,
+            1,
+            b"",
+            b"",
+        );
+        assert_grep(
+            &["grep", "--binary-files=without-match", "--text", "a"],
+            sample,
+            0,
+            b"a\0b\n",
+            b"",
+        );
+        assert_grep(&["grep", "-I", "-c", "a"], sample, 1, b"0\n", b"");
+        assert_grep(&["grep", "-I", "-l", "a"], sample, 1, b"", b"");
+        assert_grep(&["grep", "-I", "-q", "a"], sample, 1, b"", b"");
+        assert_grep(&["grep", "-I", "-L", "a"], sample, 1, b"(standard input)\n", b"");
+        assert_grep(
+            &["grep", "--binary-files=without-match", "-c", "a"],
+            sample,
+            1,
+            b"0\n",
+            b"",
+        );
+        assert_grep(&["grep", "-c", "foo"], sample, 0, b"1\n", b"");
+        assert_grep(&["grep", "-l", "foo"], sample, 0, b"(standard input)\n", b"");
+        assert_grep(&["grep", "-v", "zzz"], sample, 0, b"", msg);
+        assert_grep(&["grep", "-v", "a"], sample, 0, b"", msg);
+        assert_grep(&["grep", "-e", ""], b"a\0b\n", 0, b"", msg);
+        assert_grep(&["grep", "-x", ""], b"a\0\n\n", 0, b"", msg);
+        assert_grep(&["grep", "a"], b"\0", 1, b"", b"");
+        // A NUL splits the line before matching. `-a` keeps the raw bytes.
+        assert_grep(&["grep", "-c", "."], sample, 0, b"3\n", b"");
+        assert_grep(&["grep", "-a", "-c", "."], sample, 0, b"2\n", b"");
+        assert_grep(&["grep", "-c", "^a$"], sample, 0, b"1\n", b"");
+        assert_grep(&["grep", "-a", "-c", "^a$"], sample, 1, b"0\n", b"");
+        assert_grep(&["grep", "^a$"], sample, 0, b"", msg);
+        assert_grep(&["grep", "a.b"], sample, 1, b"", b"");
+        assert_grep(&["grep", "-a", "a.b"], sample, 0, b"a\0b\n", b"");
+        assert_grep(&["grep", "-c", "-v", "zzz"], b"a\0b\n", 0, b"2\n", b"");
+        assert_grep(&["grep", "-c", "-o", "a"], b"a\0a\n", 0, b"2\n", b"");
+        assert_grep(&["grep", "-o", "a"], sample, 0, b"", msg);
+        assert_grep(&["grep", "-q", "a.b"], sample, 1, b"", b"");
+        assert_grep(&["grep", "-l", "a.b"], sample, 1, b"", b"");
+        assert_grep(&["grep", "-L", "a.b"], sample, 1, b"(standard input)\n", b"");
+        assert_grep(&["grep", "-L", "b"], sample, 0, b"", b"");
+
+        let dir = Scratch::new("binary");
+        let bin = dir.path().join("a.bin");
+        let text = dir.path().join("b.txt");
+        fs::write(&bin, b"x\0\nfoo\n").unwrap();
+        fs::write(&text, b"foo\n").unwrap();
+        let bin_s = bin.display().to_string();
+        let text_s = text.display().to_string();
+        let file_msg = format!("grep: {bin_s}: binary file matches\n");
+        assert_grep(&["grep", "foo", &bin_s], b"", 0, b"", file_msg.as_bytes());
+        assert_grep(&["grep", "-H", "foo", &bin_s], b"", 0, b"", file_msg.as_bytes());
+        assert_grep(&["grep", "-h", "foo", &bin_s], b"", 0, b"", file_msg.as_bytes());
+        assert_grep(&["grep", "-a", "foo", &bin_s], b"", 0, b"foo\n", b"");
+        assert_grep(&["grep", "-c", "foo", &bin_s], b"", 0, b"1\n", b"");
+        assert_grep(&["grep", "-l", "foo", &bin_s], b"", 0, format!("{bin_s}\n").as_bytes(), b"");
+        assert_grep(&["grep", "-lZ", "foo", &bin_s], b"", 0, format!("{bin_s}\0").as_bytes(), b"");
+        let both_out = format!("{text_s}:foo\n");
+        assert_grep(
+            &["grep", "foo", &text_s, &bin_s],
+            b"",
+            0,
+            both_out.as_bytes(),
+            file_msg.as_bytes(),
+        );
+        let other = dir.path().join("c.bin");
+        fs::write(&other, b"y\0\nfoo\n").unwrap();
+        let other_s = other.display().to_string();
+        let two_err = format!(
+            "grep: {bin_s}: binary file matches\ngrep: {other_s}: binary file matches\n"
+        );
+        assert_grep(
+            &["grep", "foo", &bin_s, &other_s],
+            b"",
+            0,
+            b"",
+            two_err.as_bytes(),
+        );
+
+        // Match in an earlier 96 KiB buffer, NUL only in a later one.
+        let mut big = b"xxx\n".to_vec();
+        for _ in 0..40_000 {
+            big.extend_from_slice(b"yyy\n");
+        }
+        big.extend_from_slice(b"z\n\0");
+        assert_grep(&["grep", "xxx"], &big, 0, b"xxx\n", b"");
+        assert_grep(&["grep", "-E", "xxx|z"], &big, 0, b"xxx\n", msg);
+        assert_grep(&["grep", "-I", "xxx"], &big, 1, b"xxx\n", b"");
+        assert_grep(&["grep", "-I", "-c", "xxx"], &big, 1, b"0\n", b"");
+        assert_grep(&["grep", "-a", "xxx"], &big, 0, b"xxx\n", b"");
+        assert_grep(&["grep", "-l", "xxx"], &big, 0, b"(standard input)\n", b"");
+        assert_grep(&["grep", "-I", "-l", "xxx"], &big, 0, b"(standard input)\n", b"");
+        assert_grep(&["grep", "-c", "xxx"], &big, 0, b"1\n", b"");
+
+        // A line that crosses the 96 KiB read still carries the real byte offset.
+        let mut wide = vec![b'a'; 100_000];
+        wide.extend_from_slice(b"\nfoo\n");
+        assert_grep(&["grep", "-b", "foo"], &wide, 0, b"100001:foo\n", b"");
     }
 }
