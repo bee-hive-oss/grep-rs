@@ -5,6 +5,7 @@
 
 mod regex;
 
+use std::collections::VecDeque;
 use std::env;
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -70,6 +71,14 @@ struct Cfg {
     files_without_match: bool,
     /// `-Z` / `--null`. A NUL follows each file name instead of the usual separator.
     null_names: bool,
+    /// `-A` / `-B` / `-C` / `-NUM` was set, even when the count is zero.
+    context: bool,
+    /// Leading context lines. An explicit `-B` beats `-C`.
+    before: u64,
+    /// Trailing context lines. An explicit `-A` beats `-C`.
+    after: u64,
+    /// Separator between non-adjacent context groups. `None` suppresses it.
+    group_sep: Option<Vec<u8>>,
 }
 
 struct Run {
@@ -183,6 +192,10 @@ fn parse_args(
         files_with_matches: false,
         files_without_match: false,
         null_names: false,
+        context: false,
+        before: 0,
+        after: 0,
+        group_sep: Some(b"--".to_vec()),
     };
     let mut ps = Parse {
         args,
@@ -191,6 +204,10 @@ fn parse_args(
         cfg,
         got_pattern: false,
         options_done: false,
+        ctx_before: None,
+        ctx_after: None,
+        ctx_default: None,
+        group_sep: None,
     };
     while ps.i < ps.args.len() {
         let a = ps.args[ps.i].clone();
@@ -214,8 +231,20 @@ fn parse_args(
     let Parse {
         mut cfg,
         got_pattern,
+        ctx_before,
+        ctx_after,
+        ctx_default,
+        group_sep,
         ..
     } = ps;
+    cfg.context = ctx_before.is_some() || ctx_after.is_some() || ctx_default.is_some();
+    if cfg.context {
+        cfg.before = ctx_before.unwrap_or(ctx_default.unwrap_or(0));
+        cfg.after = ctx_after.unwrap_or(ctx_default.unwrap_or(0));
+    }
+    if let Some(sep) = group_sep {
+        cfg.group_sep = sep;
+    }
     if !got_pattern {
         return Err(usage(name, stderr));
     }
@@ -236,6 +265,14 @@ struct Parse<'a> {
     cfg: Cfg,
     got_pattern: bool,
     options_done: bool,
+    /// Explicit `-B`. `Some(0)` is set and must beat a later `-C`.
+    ctx_before: Option<u64>,
+    /// Explicit `-A`.
+    ctx_after: Option<u64>,
+    /// `-C` / `-NUM`, used for whichever side was not set explicitly.
+    ctx_default: Option<u64>,
+    /// `Some(None)` is `--no-group-separator`. `Some(Some(bytes))` is a custom separator.
+    group_sep: Option<Option<Vec<u8>>>,
 }
 
 fn parse_long(
@@ -288,6 +325,23 @@ fn parse_long(
         "--line-number" => ps.cfg.line_number = true,
         "--only-matching" => ps.cfg.only_matching = true,
         "--byte-offset" => ps.cfg.byte_offset = true,
+        "--after-context" => {
+            let v = need_val(inline, ps, "after-context", stderr)?;
+            ps.ctx_after = Some(context_num(ps.name, &v, stderr)?);
+        }
+        "--before-context" => {
+            let v = need_val(inline, ps, "before-context", stderr)?;
+            ps.ctx_before = Some(context_num(ps.name, &v, stderr)?);
+        }
+        "--context" => {
+            let v = need_val(inline, ps, "context", stderr)?;
+            ps.ctx_default = Some(context_num(ps.name, &v, stderr)?);
+        }
+        "--group-separator" => {
+            let v = need_val(inline, ps, "group-separator", stderr)?;
+            ps.group_sep = Some(Some(v.into_bytes()));
+        }
+        "--no-group-separator" => ps.group_sep = Some(None),
         "--word-regexp" => ps.cfg.whole_word = true,
         "--line-regexp" => ps.cfg.whole_line = true,
         "--with-filename" => ps.cfg.filename = Some(true),
@@ -361,6 +415,31 @@ fn parse_short(
                 ps.cfg.files_with_matches = false;
             }
             'Z' => ps.cfg.null_names = true,
+            'A' => {
+                let v = short_val(&chars, k, ps, "A", stderr)?;
+                ps.ctx_after = Some(context_num(ps.name, &v, stderr)?);
+                break;
+            }
+            'B' => {
+                let v = short_val(&chars, k, ps, "B", stderr)?;
+                ps.ctx_before = Some(context_num(ps.name, &v, stderr)?);
+                break;
+            }
+            'C' => {
+                let v = short_val(&chars, k, ps, "C", stderr)?;
+                ps.ctx_default = Some(context_num(ps.name, &v, stderr)?);
+                break;
+            }
+            '0'..='9' => {
+                let mut num = u64::from(chars[k] as u8 - b'0');
+                while k + 1 < chars.len() && chars[k + 1].is_ascii_digit() {
+                    k += 1;
+                    num = num
+                        .saturating_mul(10)
+                        .saturating_add(u64::from(chars[k] as u8 - b'0'));
+                }
+                ps.ctx_default = Some(num);
+            }
             'e' => {
                 let pat = short_val(&chars, k, ps, "e", stderr)?;
                 push_pats(&mut ps.cfg.patterns, &pat);
@@ -418,6 +497,14 @@ fn need_val(
     }
     ps.i += 1;
     Ok(ps.args[ps.i].clone())
+}
+
+fn context_num(name: &str, raw: &str, stderr: &mut dyn Write) -> Result<u64, i32> {
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        let _ = writeln!(stderr, "{name}: {raw}: invalid context length argument");
+        return Err(2);
+    }
+    Ok(raw.parse::<u64>().unwrap_or(u64::MAX))
 }
 
 fn usage(name: &str, stderr: &mut dyn Write) -> i32 {
@@ -693,6 +780,42 @@ fn search_reader<R: Read>(
     let mut count = 0u64;
     let mut file_matched = false;
     let mut line_off = 0u64;
+    let track_context = cfg.context
+        && !cfg.count
+        && !cfg.quiet
+        && !cfg.files_with_matches
+        && !cfg.files_without_match;
+    if track_context {
+        let mut ctx = CtxOut {
+            stdout,
+            name,
+            show_name,
+            cfg,
+            ring: VecDeque::new(),
+            pending_after: 0,
+            emitted: false,
+            last_lineno: 0,
+        };
+        loop {
+            buf.clear();
+            let n = reader.read_until(b'\n', &mut buf)?;
+            if n == 0 {
+                break;
+            }
+            let start = line_off;
+            line_off += n as u64;
+            lineno += 1;
+            if buf.last() == Some(&b'\n') {
+                buf.pop();
+            }
+            let selected = line_selected(&buf, cfg, compiled);
+            if selected {
+                run.matched = true;
+            }
+            ctx.observe(&buf, lineno, start, selected, compiled)?;
+        }
+        return Ok(());
+    }
     loop {
         buf.clear();
         let n = reader.read_until(b'\n', &mut buf)?;
@@ -727,28 +850,34 @@ fn search_reader<R: Read>(
         if cfg.only_matching {
             // `-o -v` selects lines but prints nothing. Exit status still follows.
             if !cfg.invert {
-                for (s, e) in match_spans(&buf, cfg, compiled) {
-                    let off = start + s as u64;
-                    write_line(
-                        stdout,
+                write_only_matches(
+                    stdout,
+                    cfg,
+                    compiled,
+                    &LineHead {
                         name,
                         show_name,
-                        cfg.line_number.then_some(lineno),
-                        cfg.byte_offset.then_some(off),
-                        &buf[s..e],
-                        cfg.null_names,
-                    )?;
-                }
+                        lineno: cfg.line_number.then_some(lineno),
+                        byte_off: None,
+                        selected: true,
+                        null_names: cfg.null_names,
+                    },
+                    start,
+                    &buf,
+                )?;
             }
         } else {
             write_line(
                 stdout,
-                name,
-                show_name,
-                cfg.line_number.then_some(lineno),
-                cfg.byte_offset.then_some(start),
+                &LineHead {
+                    name,
+                    show_name,
+                    lineno: cfg.line_number.then_some(lineno),
+                    byte_off: cfg.byte_offset.then_some(start),
+                    selected: true,
+                    null_names: cfg.null_names,
+                },
                 &buf,
-                cfg.null_names,
             )?;
         }
     }
@@ -791,27 +920,172 @@ fn write_name_prefix(stdout: &mut dyn Write, name: &str, null_names: bool) -> io
     }
 }
 
-fn write_line(
-    stdout: &mut dyn Write,
-    name: &str,
+#[derive(Clone, Copy)]
+struct LineHead<'a> {
+    name: &'a str,
     show_name: bool,
     lineno: Option<u64>,
     byte_off: Option<u64>,
-    buf: &[u8],
+    /// Selected lines use `:`. Context lines use `-`.
+    selected: bool,
     null_names: bool,
-) -> io::Result<()> {
-    if show_name {
-        write_name_prefix(stdout, name, null_names)?;
+}
+
+fn write_line(stdout: &mut dyn Write, head: &LineHead<'_>, buf: &[u8]) -> io::Result<()> {
+    let sep = if head.selected { b':' } else { b'-' };
+    if head.show_name {
+        write!(stdout, "{}", head.name)?;
+        if head.null_names {
+            stdout.write_all(&[0])?;
+        } else {
+            stdout.write_all(&[sep])?;
+        }
     }
-    if let Some(lineno) = lineno {
-        write!(stdout, "{lineno}:")?;
+    if let Some(lineno) = head.lineno {
+        write!(stdout, "{lineno}")?;
+        stdout.write_all(&[sep])?;
     }
-    if let Some(off) = byte_off {
-        write!(stdout, "{off}:")?;
+    if let Some(off) = head.byte_off {
+        write!(stdout, "{off}")?;
+        stdout.write_all(&[sep])?;
     }
     stdout.write_all(buf)?;
     stdout.write_all(b"\n")?;
     Ok(())
+}
+
+fn write_only_matches(
+    stdout: &mut dyn Write,
+    cfg: &Cfg,
+    compiled: &[regex::Regex],
+    head: &LineHead<'_>,
+    start: u64,
+    buf: &[u8],
+) -> io::Result<()> {
+    for (s, e) in match_spans(buf, cfg, compiled) {
+        let off = start + s as u64;
+        write_line(
+            stdout,
+            &LineHead {
+                byte_off: cfg.byte_offset.then_some(off),
+                selected: true,
+                ..*head
+            },
+            &buf[s..e],
+        )?;
+    }
+    Ok(())
+}
+
+struct Held {
+    buf: Vec<u8>,
+    lineno: u64,
+    start: u64,
+}
+
+/// One file's context window. The ring keeps at most `-B` unseen lines, so a
+/// huge `-B` stays bounded by the lines actually read.
+struct CtxOut<'a> {
+    stdout: &'a mut dyn Write,
+    name: &'a str,
+    show_name: bool,
+    cfg: &'a Cfg,
+    ring: VecDeque<Held>,
+    pending_after: u64,
+    emitted: bool,
+    last_lineno: u64,
+}
+
+impl CtxOut<'_> {
+    fn observe(
+        &mut self,
+        buf: &[u8],
+        lineno: u64,
+        start: u64,
+        selected: bool,
+        compiled: &[regex::Regex],
+    ) -> io::Result<()> {
+        if selected {
+            let first = self.ring.front().map(|held| held.lineno).unwrap_or(lineno);
+            if self.emitted && first > self.last_lineno.saturating_add(1) {
+                self.separator()?;
+            }
+            while let Some(held) = self.ring.pop_front() {
+                self.emit(&held.buf, held.lineno, held.start, false, compiled)?;
+            }
+            self.emit(buf, lineno, start, true, compiled)?;
+            self.pending_after = self.cfg.after;
+            return Ok(());
+        }
+        if self.pending_after > 0 {
+            self.emit(buf, lineno, start, false, compiled)?;
+            self.pending_after -= 1;
+            return Ok(());
+        }
+        if self.cfg.before > 0 {
+            self.ring.push_back(Held {
+                buf: buf.to_vec(),
+                lineno,
+                start,
+            });
+            while self.ring.len() as u64 > self.cfg.before {
+                self.ring.pop_front();
+            }
+        }
+        Ok(())
+    }
+
+    fn separator(&mut self) -> io::Result<()> {
+        if let Some(sep) = &self.cfg.group_sep {
+            self.stdout.write_all(sep)?;
+            self.stdout.write_all(b"\n")?;
+        }
+        Ok(())
+    }
+
+    fn emit(
+        &mut self,
+        buf: &[u8],
+        lineno: u64,
+        start: u64,
+        selected: bool,
+        compiled: &[regex::Regex],
+    ) -> io::Result<()> {
+        self.emitted = true;
+        self.last_lineno = lineno;
+        if self.cfg.only_matching {
+            if selected && !self.cfg.invert {
+                write_only_matches(
+                    self.stdout,
+                    self.cfg,
+                    compiled,
+                    &LineHead {
+                        name: self.name,
+                        show_name: self.show_name,
+                        lineno: self.cfg.line_number.then_some(lineno),
+                        byte_off: None,
+                        selected: true,
+                        null_names: self.cfg.null_names,
+                    },
+                    start,
+                    buf,
+                )?;
+            }
+            return Ok(());
+        }
+        write_line(
+            self.stdout,
+            &LineHead {
+                name: self.name,
+                show_name: self.show_name,
+                lineno: self.cfg.line_number.then_some(lineno),
+                byte_off: self.cfg.byte_offset.then_some(start),
+                selected,
+                null_names: self.cfg.null_names,
+            },
+            buf,
+        )
+    }
 }
 
 /// Non-empty matches in order. An empty match is skipped and the search
@@ -1733,5 +2007,90 @@ mod tests {
 
         let (code, out, err) = run_grep(&["grep", "-x", "a*"], b"aaa\nba\n\n");
         assert_eq!((code, out.as_str(), err.as_str()), (0, "aaa\n\n", ""));
+    }
+
+    #[test]
+    fn context_lines_follow_gnu() {
+        let lines = b"a\nb\nc\nd\ne\n";
+        let (code, out, err) = run_grep(&["grep", "-A1", "c"], lines);
+        assert_eq!((code, out.as_str(), err.as_str()), (0, "c\nd\n", ""));
+
+        let (code, out, err) = run_grep(&["grep", "-B1", "c"], lines);
+        assert_eq!((code, out.as_str(), err.as_str()), (0, "b\nc\n", ""));
+
+        let (code, out, err) = run_grep(&["grep", "-C1", "c"], lines);
+        assert_eq!((code, out.as_str(), err.as_str()), (0, "b\nc\nd\n", ""));
+
+        let (code, out, err) = run_grep(&["grep", "-1", "c"], lines);
+        assert_eq!((code, out.as_str(), err.as_str()), (0, "b\nc\nd\n", ""));
+
+        let seven = b"a\nb\nc\nd\ne\nf\ng\n";
+        let (code, out, err) = run_grep(&["grep", "-A1", "[bf]"], seven);
+        assert_eq!((code, out.as_str(), err.as_str()), (0, "b\nc\n--\nf\ng\n", ""));
+
+        let (code, out, err) = run_grep(&["grep", "-nC1", "[bf]"], seven);
+        assert_eq!(
+            (code, out.as_str(), err.as_str()),
+            (0, "1-a\n2:b\n3-c\n--\n5-e\n6:f\n7-g\n", "")
+        );
+
+        let (code, out, err) = run_grep(&["grep", "-A1", "--group-separator=##", "[bf]"], seven);
+        assert_eq!((code, out.as_str(), err.as_str()), (0, "b\nc\n##\nf\ng\n", ""));
+
+        let (code, out, err) = run_grep(&["grep", "-A1", "--no-group-separator", "[bf]"], seven);
+        assert_eq!((code, out.as_str(), err.as_str()), (0, "b\nc\nf\ng\n", ""));
+
+        let (code, out, err) = run_grep(&["grep", "-A9", "b"], b"a\nb\nc\nd\n");
+        assert_eq!((code, out.as_str(), err.as_str()), (0, "b\nc\nd\n", ""));
+
+        let (code, out, err) = run_grep(&["grep", "-vA1", "[bc]"], b"a\nb\nc\nd\n");
+        assert_eq!((code, out.as_str(), err.as_str()), (0, "a\nb\n--\nd\n", ""));
+
+        let (code, out, err) = run_grep(&["grep", "-cA1", "b"], b"a\nb\nc\n");
+        assert_eq!((code, out.as_str(), err.as_str()), (0, "1\n", ""));
+
+        let (code, out, err) = run_grep(&["grep", "-A", "x", "a"], b"a\nb\n");
+        assert_eq!(code, 2);
+        assert_eq!(out, "");
+        assert_eq!(err, "grep: x: invalid context length argument\n");
+
+        let (code, out, err) = run_grep(&["grep", "-nH", "-B1", "c"], b"a\nb\nc\n");
+        assert_eq!(
+            (code, out.as_str(), err.as_str()),
+            (0, "(standard input)-2-b\n(standard input):3:c\n", "")
+        );
+
+        let (code, out, err) = run_grep(&["grep", "-nb", "-A1", "b"], b"a\nb\nc\n");
+        assert_eq!((code, out.as_str(), err.as_str()), (0, "2:2:b\n3-4-c\n", ""));
+
+        let (code, out, err) = run_grep(&["grep", "-C0", "[bf]"], seven);
+        assert_eq!((code, out.as_str(), err.as_str()), (0, "b\n--\nf\n", ""));
+
+        let (code, out, err) = run_grep(&["grep", "-o", "-C0", "b"], b"b\nx\nb\n");
+        assert_eq!((code, out.as_str(), err.as_str()), (0, "b\n--\nb\n", ""));
+
+        let (code, out, err) = run_grep(&["grep", "-o", "-A1", "b"], b"b\nx\nb\n");
+        assert_eq!((code, out.as_str(), err.as_str()), (0, "b\nb\n", ""));
+
+        let (code, out, err) = run_grep(&["grep", "-n1", "c"], b"a\nb\nc\nd\n");
+        assert_eq!((code, out.as_str(), err.as_str()), (0, "2-b\n3:c\n4-d\n", ""));
+
+        let (code, out, err) = run_grep(&["grep", "-A2", "-C1", "c"], lines);
+        assert_eq!((code, out.as_str(), err.as_str()), (0, "b\nc\nd\ne\n", ""));
+
+        let (code, out, err) = run_grep(&["grep", "--context", "1", "c"], lines);
+        assert_eq!((code, out.as_str(), err.as_str()), (0, "b\nc\nd\n", ""));
+
+        let (code, out, err) = run_grep(&["grep", "--group-separator=", "-A1", "[bf]"], seven);
+        assert_eq!((code, out.as_str(), err.as_str()), (0, "b\nc\n\nf\ng\n", ""));
+
+        let dir = Scratch::new("context");
+        let file = dir.path().join("a.txt");
+        fs::write(&file, "a\nb\nc\n").unwrap();
+        let path = file.display().to_string();
+        let (code, out, err) = run_grep(&["grep", "-nH", "-B1", "c", &path], b"");
+        assert_eq!(code, 0);
+        assert_eq!(err, "");
+        assert_eq!(out, format!("{path}-2-b\n{path}:3:c\n"));
     }
 }
