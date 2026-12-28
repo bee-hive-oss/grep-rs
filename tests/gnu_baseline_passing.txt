@@ -2,3 +2,45 @@
 # Only tests that genuinely exercise the candidate and pass for the
 # right reason belong here. Weak or false stub passes are omitted on
 # purpose; add a name in the same PR that makes it pass honestly.
+backref
+backref-alt
+backref-word
+backslash-dot
+binary-file-matches
+bogus-wctob
+c-locale
+case-fold-backref
+case-fold-backslash-w
+case-fold-char-class
+case-fold-char-range
+case-fold-char-type
+context-0
+count-newline
+dfa-heap-overrun
+dfa-infloop
+dfaexec-multibyte
+empty
+epipe
+fedora
+fgrep-longest
+file
+fillbuf-long-line
+grep-dev-null-out
+grep-dir
+inconsistent-range
+kwset-abuse
+match-lines
+mb-dot-newline
+multiple-begin-or-end-line
+options
+posix-bracket
+proc
+repetition-overflow
+reversed-range-endpoints
+spencer1-locale
+stack-overflow
+triple-backref
+two-files
+warn-char-classes
+word-multi-file
+y2038-vs-32-bit

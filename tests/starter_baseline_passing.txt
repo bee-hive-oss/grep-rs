@@ -3,3 +3,11 @@
 02_help
 03_unknown_option
 04_version_short
+05_basic_match
+06_no_match
+07_ignore_case
+08_count
+09_invert
+10_line_number
+11_fixed_string
+12_extended_or
