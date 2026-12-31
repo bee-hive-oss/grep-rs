@@ -74,6 +74,8 @@ pub(crate) struct Cfg {
     /// alternation is quadratic in the pattern count (GNU grep bug 82134).
     pub(crate) patterns: Vec<Pat>,
     pub(crate) files: Vec<OsString>,
+    /// `files` is the `.` that a recursive search without a file operand reads.
+    pub(crate) implicit_dot: bool,
     /// Globs from `--exclude` and `--exclude-from`, kept as separate strings.
     pub(crate) excludes: Vec<Vec<u8>>,
     pub(crate) fixed: bool,
@@ -361,6 +363,7 @@ fn parse_args(
         binary: BinaryMode::Binary,
         max_count: None,
         initial_tab: false,
+        implicit_dot: false,
         directories: DirAction::Read,
         devices_skip: false,
         null_data: false,
@@ -434,6 +437,7 @@ fn parse_args(
     if cfg.files.is_empty() {
         if cfg.recursive {
             cfg.files.push(".".into());
+            cfg.implicit_dot = true;
         } else {
             cfg.files.push("-".into());
         }
