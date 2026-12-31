@@ -46,6 +46,52 @@ pub(crate) fn visit(job: &mut Job<'_>, path: &Path, command_line: bool, show_nam
     visit_rec(job, path, command_line, show_name, &mut ancestors);
 }
 
+/// GNU reports this only when a search could keep appending matches to its
+/// own input. `-q`, `-c`, `-l`, `-L`, and `-m` 0 or 1 stop soon enough that
+/// GNU leaves the file alone.
+fn also_output_check_applies(cfg: &Cfg) -> bool {
+    if cfg.quiet || cfg.count || cfg.files_with_matches || cfg.files_without_match {
+        return false;
+    }
+    !matches!(cfg.max_count, Some(0 | 1))
+}
+
+fn regular_file_id(meta: &fs::Metadata) -> Option<(u64, u64)> {
+    if meta.file_type().is_file() {
+        Some((meta.dev(), meta.ino()))
+    } else {
+        None
+    }
+}
+
+fn stdout_file_id() -> Option<(u64, u64)> {
+    let meta = fs::metadata("/proc/self/fd/1").ok()?;
+    regular_file_id(&meta)
+}
+
+/// True when this input must be skipped. Sets the error status and prints
+/// GNU's diagnostic unless `-s` is on.
+fn refuse_if_input_is_output(job: &mut Job<'_>, label: &str, input: &fs::Metadata) -> bool {
+    if !also_output_check_applies(job.cfg) {
+        return false;
+    }
+    let Some(in_id) = regular_file_id(input) else {
+        return false;
+    };
+    if stdout_file_id() != Some(in_id) {
+        return false;
+    }
+    if !job.cfg.no_messages {
+        let _ = writeln!(
+            job.stderr,
+            "{}: {label}: input file is also the output",
+            job.name
+        );
+    }
+    job.run.had_error = true;
+    true
+}
+
 fn visit_rec(
     job: &mut Job<'_>,
     path: &Path,
@@ -58,6 +104,11 @@ fn visit_rec(
     }
     if path.as_os_str() == "-" {
         let label = "(standard input)";
+        if let Ok(meta) = fs::metadata("/proc/self/fd/0")
+            && refuse_if_input_is_output(job, label, &meta)
+        {
+            return;
+        }
         let cfg = job.cfg;
         let compiled = job.compiled;
         let name = job.name;
@@ -163,6 +214,11 @@ fn visit_rec(
     let shown = display_path(path);
     match File::open(path) {
         Ok(file) => {
+            if let Ok(meta) = file.metadata()
+                && refuse_if_input_is_output(job, &shown, &meta)
+            {
+                return;
+            }
             let cfg = job.cfg;
             let compiled = job.compiled;
             let name = job.name;
@@ -1002,5 +1058,130 @@ Try 'grep --help' for more information.\n"
         assert_eq!(code, 2);
         assert!(out.is_empty(), "{out:?}");
         assert_eq!(err, unrecognized("--include"));
+    }
+
+    /// Spawn grep with stdout pointed at `stdout_name`. `append` is `>>`;
+    /// otherwise the file is truncated the way `>` does. A timeout kills a
+    /// regression that fills the file instead of stopping.
+    fn run_same_file(
+        dir: &Path,
+        args: &[&str],
+        stdin_name: Option<&str>,
+        stdout_name: &str,
+        append: bool,
+    ) -> (i32, Vec<u8>) {
+        let stdout_path = dir.join(stdout_name);
+        let mut cmd = Command::new("timeout");
+        cmd.arg("--signal=KILL")
+            .arg("5")
+            .arg(built_grep())
+            .current_dir(dir)
+            .args(args);
+        if let Some(name) = stdin_name {
+            cmd.stdin(std::fs::File::open(dir.join(name)).unwrap());
+        } else {
+            cmd.stdin(std::process::Stdio::null());
+        }
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .append(append)
+            .truncate(!append)
+            .open(&stdout_path)
+            .unwrap();
+        cmd.stdout(file);
+        let out = cmd.output().expect("spawn grep");
+        (out.status.code().unwrap_or(1), out.stderr)
+    }
+
+    #[test]
+    fn input_equals_output_reports_and_stops() {
+        let dir = Scratch::new("eq-out");
+        let out = dir.0.join("out");
+        std::fs::write(&out, "0\n1\n").unwrap();
+        let before = std::fs::read(&out).unwrap();
+        let (code, err) = run_same_file(&dir.0, &["0", "out"], Some("out"), "out", true);
+        assert_ne!(code, 137, "grep filled the output until timeout");
+        assert_eq!(code, 2, "{}", String::from_utf8_lossy(&err));
+        assert_eq!(err, b"grep: out: input file is also the output\n");
+        assert_eq!(std::fs::read(&out).unwrap(), before);
+    }
+
+    #[test]
+    fn stdin_equals_output_reports_standard_input() {
+        let dir = Scratch::new("eq-stdin");
+        let out = dir.0.join("out");
+        std::fs::write(&out, "0\n1\n").unwrap();
+        let before = std::fs::read(&out).unwrap();
+        let (code, err) = run_same_file(&dir.0, &["0", "-"], Some("out"), "out", true);
+        assert_ne!(code, 137, "grep filled the output until timeout");
+        assert_eq!(code, 2, "{}", String::from_utf8_lossy(&err));
+        assert_eq!(
+            err,
+            b"grep: (standard input): input file is also the output\n"
+        );
+        assert_eq!(std::fs::read(&out).unwrap(), before);
+
+        let (code, err) = run_same_file(&dir.0, &["0"], Some("out"), "out", true);
+        assert_eq!(code, 2, "{}", String::from_utf8_lossy(&err));
+        assert_eq!(
+            err,
+            b"grep: (standard input): input file is also the output\n"
+        );
+        assert_eq!(std::fs::read(&out).unwrap(), before);
+    }
+
+    #[test]
+    fn input_equals_output_skipped_for_quiet_and_file_lists() {
+        let dir = Scratch::new("eq-skip");
+        let out = dir.0.join("out");
+        let original = b"0\n1\n";
+        std::fs::write(&out, original).unwrap();
+
+        let (code, err) = run_same_file(&dir.0, &["-q", "0", "out"], Some("out"), "out", true);
+        assert_eq!(code, 0, "{}", String::from_utf8_lossy(&err));
+        assert!(err.is_empty(), "{err:?}");
+        assert_eq!(std::fs::read(&out).unwrap(), original);
+
+        let (code, err) = run_same_file(&dir.0, &["-m1", "0", "out"], Some("out"), "out", true);
+        assert_eq!(code, 0, "{}", String::from_utf8_lossy(&err));
+        assert!(err.is_empty(), "{err:?}");
+        assert_eq!(std::fs::read(&out).unwrap(), b"0\n1\n0\n");
+
+        std::fs::write(&out, original).unwrap();
+        let (code, err) = run_same_file(&dir.0, &["-l", "0", "out"], Some("out"), "out", true);
+        assert_eq!(code, 0, "{}", String::from_utf8_lossy(&err));
+        assert!(err.is_empty(), "{err:?}");
+        assert_eq!(std::fs::read(&out).unwrap(), b"0\n1\nout\n");
+
+        std::fs::write(&out, original).unwrap();
+        let (code, err) = run_same_file(&dir.0, &["-L", "0", "out"], Some("out"), "out", true);
+        assert_eq!(code, 0, "{}", String::from_utf8_lossy(&err));
+        assert!(err.is_empty(), "{err:?}");
+        assert_eq!(std::fs::read(&out).unwrap(), original);
+    }
+
+    #[test]
+    fn input_equals_output_truncate_reports() {
+        let dir = Scratch::new("eq-trunc");
+        let out = dir.0.join("out");
+        std::fs::write(&out, "0\n1\n").unwrap();
+        let (code, err) = run_same_file(&dir.0, &["0", "out"], None, "out", false);
+        assert_ne!(code, 137, "grep filled the output until timeout");
+        assert_eq!(code, 2, "{}", String::from_utf8_lossy(&err));
+        assert_eq!(err, b"grep: out: input file is also the output\n");
+        assert_eq!(std::fs::read(&out).unwrap(), b"");
+    }
+
+    #[test]
+    fn different_output_file_is_unaffected() {
+        let dir = Scratch::new("eq-other");
+        std::fs::write(dir.0.join("other"), "0\n").unwrap();
+        let out = dir.0.join("out");
+        std::fs::write(&out, "1\n").unwrap();
+        let (code, err) = run_same_file(&dir.0, &["0", "other"], Some("out"), "out", true);
+        assert_eq!(code, 0, "{}", String::from_utf8_lossy(&err));
+        assert!(err.is_empty(), "{err:?}");
+        assert_eq!(std::fs::read(&out).unwrap(), b"1\n0\n");
     }
 }
