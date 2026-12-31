@@ -234,6 +234,7 @@ fn make_ctx<'a>(
         pending_after: 0,
         group_open,
         last_lineno: None,
+        last_selected: None,
         garbled: false,
     })
 }

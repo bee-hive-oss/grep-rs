@@ -248,6 +248,8 @@ pub(crate) struct CtxOut<'a> {
     pub(crate) group_open: bool,
     /// The last line printed from this file.
     pub(crate) last_lineno: Option<u64>,
+    /// The last selected line of this file, printed or left out.
+    pub(crate) last_selected: Option<u64>,
     /// See `is_garbled`.
     pub(crate) garbled: bool,
 }
@@ -263,8 +265,11 @@ impl CtxOut<'_> {
         compiled: &[regex::Regex],
     ) -> io::Result<()> {
         if selected {
-            let first = self.ring.front().map(|held| held.lineno).unwrap_or(lineno);
-            let follows = self.last_lineno.is_some_and(|last| first <= last + 1);
+            // Lines that were left out count too, although the ring may lack them.
+            let first = lineno.saturating_sub(self.cfg.before);
+            // With `-v`, GNU prints neighbors in one go, so nothing sets them apart.
+            let neighbor = self.cfg.invert && self.last_selected == Some(lineno - 1);
+            let follows = neighbor || self.last_lineno.is_some_and(|last| first <= last + 1);
             if self.group_open && !follows {
                 self.separator(stdout)?;
             }
@@ -273,21 +278,26 @@ impl CtxOut<'_> {
             }
             self.emit(stdout, buf, lineno, start, true, compiled)?;
             self.group_open = true;
-            if self.cfg.invert {
-                // GNU prints neighbors in one go, so nothing sets them apart.
-                self.last_lineno = Some(lineno);
-            }
+            self.last_selected = Some(lineno);
             if self.cfg.only_matching || !is_garbled(self.cfg, buf) {
                 self.pending_after = self.cfg.after;
                 return Ok(());
             }
             // The line was left out. It is still context for the next group.
             self.pending_after = 0;
+            if self.cfg.after > 0 {
+                // GNU now goes on as if it had printed everything before line 1.
+                self.last_lineno.get_or_insert(0);
+            }
         }
         if self.pending_after > 0 {
             self.emit(stdout, buf, lineno, start, false, compiled)?;
             self.pending_after -= 1;
-            return Ok(());
+            if self.last_lineno == Some(lineno) {
+                return Ok(());
+            }
+            // Left out: that ends the group, as in GNU grep.
+            self.pending_after = 0;
         }
         if self.cfg.before > 0 {
             self.ring.push_back(Held {

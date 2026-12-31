@@ -1376,6 +1376,15 @@ Try 'grep --help' for more information.\n"
         assert_eq!(got, (0, "a\na\n".into(), message.into()));
         let got = run_utf8(&["grep", "-n", "-A1", "a"], text);
         assert_eq!(got, (0, "1:a\n--\n4:a\n".into(), message.into()));
+        // A line that is left out ends its group, and `--` stands where GNU puts it.
+        for (options, text, want) in [
+            ("-nA2", &b"a\n\xffc\nc\nc\na\n"[..], "1:a\n--\n5:a\n"),
+            ("-nC1", b"\xffa\na\n", "2:a\n"),
+            ("-nC2", b"a\n\xffa\n\xffa\na\n", "1:a\n4:a\n"),
+            ("-nvB1", b"c\n\xffb\n\xffa\nc\n", "1:c\n--\n4:c\n"),
+        ] {
+            assert_eq!(run_utf8(&["grep", options, "a"], text).1, want, "{options}");
+        }
         assert_eq!(run_utf8(&["grep", "-I", "a"], text), (0, "a\na\n".into(), String::new()));
         assert_eq!(run_utf8(&["grep", "-c", "a"], text).1, "3\n");
         assert_eq!(run_grep_bytes(&["grep", "a"], text).1, b"a\n\xffa\na\n");
