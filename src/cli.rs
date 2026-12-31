@@ -1356,6 +1356,13 @@ Try 'grep --help' for more information.\n"
             assert_eq!(run_utf8(&["grep", "-i", pattern], text.as_bytes()).1, text);
         }
         assert_eq!(run_utf8(&["grep", "-iF", "*\u{dc}"], "*\u{fc}\n".as_bytes()).0, 0);
+        // With `-i`, `[:upper:]` and `[:lower:]` take every letter.
+        for pattern in ["[[:upper:]]", "[[:lower:]]", "[x[:upper:]]"] {
+            let args = ["grep", "-oi", pattern];
+            let text = "\u{df}1a\u{65e5}\u{b2}\n".as_bytes();
+            let out = run_utf8(&args, text).1;
+            assert_eq!(out, "\u{df}\na\n\u{65e5}\n", "{pattern}");
+        }
         // `\u{df}` has no single uppercase letter, and the Kelvin sign is not a `k`.
         assert_eq!(run_utf8(&["grep", "-i", "ss"], "\u{df}\n".as_bytes()).0, 1);
         assert_eq!(run_utf8(&["grep", "-i", "k"], "\u{212a}\n".as_bytes()).0, 1);

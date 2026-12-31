@@ -370,7 +370,11 @@ impl Class {
         }
         let has = |unit: u32| match u8::try_from(unit) {
             Ok(b) if !utf8 || b < 0x80 => bit_has(&self.bits, b),
-            _ => self.wide.iter().any(|wide| wide.has(unit)),
+            // `-i` turns both into `[:alpha:]`, also for letters without case.
+            _ => self.wide.iter().any(|wide| match wide {
+                Wide::Lower | Wide::Upper if ignore_case => Wide::Alpha.has(unit),
+                _ => wide.has(unit),
+            }),
         };
         let mut hit = has(unit);
         if ignore_case && !hit {
