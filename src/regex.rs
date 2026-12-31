@@ -220,7 +220,8 @@ pub fn leftmost_longest_within(
     if let Some(lit) = usable_literal(re, ignore_case) {
         return find_lit(&text[..max_end], lit, ignore_case, min_start);
     }
-    let span = thompson(&re.loose, text, ignore_case, min_start, max_end)?;
+    let longest = re.exact.is_none();
+    let span = thompson(&re.loose, text, ignore_case, min_start, max_end, longest)?;
     match &re.exact {
         None => Some(span),
         // No match can start before the loose one.
@@ -1787,12 +1788,14 @@ struct Th {
 
 /// One pass over `text`. Both lists stay sorted by `start`, so the first
 /// thread to reach a state at some position has the leftmost start.
+/// Without `longest`, only the start counts and the pass ends once it is known.
 fn thompson(
     prog: &Prog,
     text: &[u8],
     ignore_case: bool,
     min_start: usize,
     max_end: usize,
+    longest: bool,
 ) -> Option<(usize, usize)> {
     let mut best: Option<(usize, usize)> = None;
     let mut seen = vec![usize::MAX; prog.ops.len()];
@@ -1809,7 +1812,7 @@ fn thompson(
         }
         let unit = unit_at(&text[..max_end], pos, prog.utf8);
         for th in now.drain(..) {
-            if best.is_some_and(|(start, _)| th.start > start) {
+            if best.is_some_and(|(start, _)| th.start > start || (!longest && th.start == start)) {
                 break;
             }
             stack.push(th.pc);
@@ -2101,6 +2104,20 @@ mod tests {
         let pat = format!("{}a{}", "(".repeat(60), "b?)+".repeat(60));
         let re = compile(pat.as_bytes(), true).unwrap();
         assert_eq!(leftmost_longest(&re, b"xaab", false), Some((1, 4)));
+    }
+
+    #[test]
+    fn a_back_reference_match_does_not_read_the_rest_of_the_line() {
+        let re = compile(br"(.)\1", true).unwrap();
+        let text = b"aab".repeat(100_000);
+        let begin = std::time::Instant::now();
+        let mut hits = 0;
+        let mut from = 0;
+        while let Some((_, end)) = leftmost_longest_from(&re, &text, false, from) {
+            (hits, from) = (hits + 1, end);
+            assert!(begin.elapsed().as_secs() < 20, "{hits} hits");
+        }
+        assert_eq!(hits, 100_000);
     }
 
     #[test]
