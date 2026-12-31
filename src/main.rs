@@ -11,6 +11,7 @@ mod regex;
 mod search;
 
 use std::env;
+use std::ffi::OsString;
 use std::process;
 
 use cli::dispatch;
@@ -31,7 +32,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 fn main() {
-    let args: Vec<String> = env::args().collect();
+    let args: Vec<OsString> = env::args_os().collect();
     let code = dispatch(&args);
     if code != 0 {
         process::exit(code);
@@ -268,11 +269,11 @@ mod tests {
         for i in 0..20_000 {
             body.push_str(&format!("tok{i:05}\n"));
         }
-        let stored = lines_from(&body);
+        let stored = lines_from(body.as_bytes());
         assert_eq!(stored.len(), 20_000);
         let bytes: usize = stored.iter().map(|pat| pat.len()).sum();
         assert!(bytes < 400_000, "{bytes}");
-        assert!(stored.iter().all(|pat| !pat.contains('|')));
+        assert!(stored.iter().all(|pat| !pat.contains(&b'|')));
         fs::write(&pats, &body).unwrap();
         fs::write(&hay, "tok00042\nnope\n").unwrap();
         let pat_s = pats.display().to_string();

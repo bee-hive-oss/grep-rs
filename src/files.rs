@@ -12,7 +12,7 @@ use crate::search::{SearchOut, search_reader};
 
 pub(crate) fn report_io(
     name: &str,
-    path: &str,
+    path: &OsStr,
     err: &io::Error,
     no_messages: bool,
     stderr: &mut dyn Write,
@@ -26,11 +26,13 @@ pub(crate) fn report_io(
         io::ErrorKind::PermissionDenied => "Permission denied",
         _ => return report_io_owned(name, path, &os_message(err), stderr),
     };
-    let _ = writeln!(stderr, "{name}: {path}: {msg}");
+    report_io_owned(name, path, msg, stderr);
 }
 
-fn report_io_owned(name: &str, path: &str, msg: &str, stderr: &mut dyn Write) {
-    let _ = writeln!(stderr, "{name}: {path}: {msg}");
+fn report_io_owned(name: &str, path: &OsStr, msg: &str, stderr: &mut dyn Write) {
+    let _ = write!(stderr, "{name}: ");
+    let _ = stderr.write_all(path.as_bytes());
+    let _ = writeln!(stderr, ": {msg}");
 }
 
 pub(crate) struct Job<'a> {
@@ -73,7 +75,7 @@ fn stdout_file_id() -> Option<(u64, u64)> {
 
 /// True when this input must be skipped. Sets the error status and prints
 /// GNU's diagnostic unless `-s` is on.
-fn refuse_if_input_is_output(job: &mut Job<'_>, label: &str, input: &fs::Metadata) -> bool {
+fn refuse_if_input_is_output(job: &mut Job<'_>, label: &OsStr, input: &fs::Metadata) -> bool {
     if !also_output_check_applies(job.cfg) {
         return false;
     }
@@ -84,11 +86,9 @@ fn refuse_if_input_is_output(job: &mut Job<'_>, label: &str, input: &fs::Metadat
         return false;
     }
     if !job.cfg.no_messages {
-        let _ = writeln!(
-            job.stderr,
-            "{}: {label}: input file is also the output",
-            job.name
-        );
+        let _ = write!(job.stderr, "{}: ", job.name);
+        let _ = job.stderr.write_all(label.as_bytes());
+        let _ = writeln!(job.stderr, ": input file is also the output");
     }
     job.run.had_error = true;
     true
@@ -107,7 +107,7 @@ fn visit_rec(
     if path.as_os_str() == "-" {
         let label = "(standard input)";
         if let Ok(meta) = fs::metadata("/proc/self/fd/0")
-            && refuse_if_input_is_output(job, label, &meta)
+            && refuse_if_input_is_output(job, label.as_ref(), &meta)
         {
             return;
         }
@@ -115,7 +115,7 @@ fn visit_rec(
         let compiled = job.compiled;
         let name = job.name;
         let result = search_reader(
-            label,
+            label.as_ref(),
             show_name,
             &mut *job.stdin,
             cfg,
@@ -128,7 +128,7 @@ fn visit_rec(
             job.run,
         );
         if let Err(err) = result {
-            report_io(job.name, label, &err, job.cfg.no_messages, job.stderr);
+            report_io(job.name, label.as_ref(), &err, job.cfg.no_messages, job.stderr);
             job.run.had_error = true;
         }
         return;
@@ -137,7 +137,7 @@ fn visit_rec(
         Ok(meta) => meta,
         Err(err) => {
             let shown = display_path(path);
-            report_io(job.name, &shown, &err, job.cfg.no_messages, job.stderr);
+            report_io(job.name, shown, &err, job.cfg.no_messages, job.stderr);
             job.run.had_error = true;
             return;
         }
@@ -162,7 +162,7 @@ fn visit_rec(
             Ok(_) => {}
             Err(err) => {
                 let shown = display_path(path);
-                report_io(job.name, &shown, &err, job.cfg.no_messages, job.stderr);
+                report_io(job.name, shown, &err, job.cfg.no_messages, job.stderr);
                 job.run.had_error = true;
                 return;
             }
@@ -173,7 +173,7 @@ fn visit_rec(
             Ok(target) => target,
             Err(err) => {
                 let shown = display_path(path);
-                report_io(job.name, &shown, &err, job.cfg.no_messages, job.stderr);
+                report_io(job.name, shown, &err, job.cfg.no_messages, job.stderr);
                 job.run.had_error = true;
                 return;
             }
@@ -187,7 +187,7 @@ fn visit_rec(
             DirAction::Read => {
                 if !job.cfg.no_messages {
                     let shown = display_path(path);
-                    let _ = writeln!(job.stderr, "{}: {shown}: Is a directory", job.name);
+                    report_io_owned(job.name, shown, "Is a directory", job.stderr);
                 }
                 job.run.had_error = true;
                 return;
@@ -211,15 +211,15 @@ fn visit_rec(
     if skip && fs::metadata(path).is_ok_and(|target| is_device(&target)) {
         return;
     }
-    let raw = path.display().to_string();
-    if file_excluded(&raw, &job.cfg.excludes, command_line) {
+    let raw = path.as_os_str().as_bytes();
+    if file_excluded(raw, &job.cfg.excludes, command_line) {
         return;
     }
     let shown = display_path(path);
     match File::open(path) {
         Ok(file) => {
             if let Ok(meta) = file.metadata()
-                && refuse_if_input_is_output(job, &shown, &meta)
+                && refuse_if_input_is_output(job, shown, &meta)
             {
                 return;
             }
@@ -227,7 +227,7 @@ fn visit_rec(
             let compiled = job.compiled;
             let name = job.name;
             if let Err(err) = search_reader(
-                &shown,
+                shown,
                 show_name,
                 file,
                 cfg,
@@ -239,12 +239,12 @@ fn visit_rec(
                 },
                 job.run,
             ) {
-                report_io(job.name, &shown, &err, job.cfg.no_messages, job.stderr);
+                report_io(job.name, shown, &err, job.cfg.no_messages, job.stderr);
                 job.run.had_error = true;
             }
         }
         Err(err) => {
-            report_io(job.name, &shown, &err, job.cfg.no_messages, job.stderr);
+            report_io(job.name, shown, &err, job.cfg.no_messages, job.stderr);
             job.run.had_error = true;
         }
     }
@@ -254,19 +254,21 @@ fn visit_rec(
 /// An explicit `.` or `./` keeps it. `parse_args` inserts `.` only when the
 /// user gave no file operand, which this process can see in its own argv.
 /// In-process tests call `drive` with a synthetic argv, so they do not omit.
-fn display_path(path: &Path) -> String {
-    let shown = path.display().to_string();
+fn display_path(path: &Path) -> &OsStr {
+    let shown = path.as_os_str();
     if omit_leading_dot_slash()
-        && let Some(rest) = shown.strip_prefix("./")
+        && let Some(rest) = shown.as_bytes().strip_prefix(b"./")
         && !rest.is_empty()
     {
-        return rest.to_string();
+        return OsStr::from_bytes(rest);
     }
     shown
 }
 
 fn omit_leading_dot_slash() -> bool {
-    let args: Vec<String> = std::env::args().collect();
+    // Not `env::args()`, which panics when some argument is not UTF-8.
+    let args = std::env::args_os().map(|arg| arg.to_string_lossy().into_owned());
+    let args: Vec<String> = args.collect();
     let Some(argv0) = args.first() else {
         return false;
     };
@@ -413,11 +415,8 @@ fn walk_directory(
         // GNU prints the warning and still exits 0 when nothing else failed.
         if !job.cfg.no_messages {
             let shown = display_path(path);
-            let _ = writeln!(
-                job.stderr,
-                "{}: {shown}: warning: recursive directory loop",
-                job.name
-            );
+            let message = "warning: recursive directory loop";
+            report_io_owned(job.name, shown, message, job.stderr);
         }
         return;
     }
@@ -431,7 +430,7 @@ fn walk_directory(
         Ok(rd) => rd,
         Err(err) => {
             let shown = display_path(path);
-            report_io(job.name, &shown, &err, job.cfg.no_messages, job.stderr);
+            report_io(job.name, shown, &err, job.cfg.no_messages, job.stderr);
             job.run.had_error = true;
             ancestors.pop();
             return;
@@ -443,7 +442,7 @@ fn walk_directory(
             Ok(ent) => names.push(ent.path()),
             Err(err) => {
                 let shown = display_path(path);
-                report_io(job.name, &shown, &err, job.cfg.no_messages, job.stderr);
+                report_io(job.name, shown, &err, job.cfg.no_messages, job.stderr);
                 job.run.had_error = true;
             }
         }
@@ -556,9 +555,9 @@ pub(crate) fn parse_directories_short(
     let raw = if rest.is_empty() {
         crate::cli::need_val(None, ps, "d", stderr)?
     } else {
-        rest.to_string()
+        rest.into()
     };
-    set_directory(ps, &raw, stderr)
+    set_directory(ps, &raw.to_string_lossy(), stderr)
 }
 
 pub(crate) fn parse_directories_long(
@@ -568,7 +567,7 @@ pub(crate) fn parse_directories_long(
     stderr: &mut dyn Write,
 ) -> Result<(), i32> {
     let raw = if let Some(v) = inline {
-        v.to_string()
+        v.into()
     } else if ps.i + 1 >= ps.args.len() {
         let name = ps.name;
         let _ = writeln!(
@@ -581,7 +580,7 @@ pub(crate) fn parse_directories_long(
         ps.i += 1;
         ps.args[ps.i].clone()
     };
-    set_directory(ps, &raw, stderr)
+    set_directory(ps, &raw.to_string_lossy(), stderr)
 }
 
 fn set_devices(
@@ -613,9 +612,9 @@ pub(crate) fn parse_devices_short(
     let raw = if rest.is_empty() {
         crate::cli::need_val(None, ps, "D", stderr)?
     } else {
-        rest.to_string()
+        rest.into()
     };
-    set_devices(ps, &raw, stderr)
+    set_devices(ps, &raw.to_string_lossy(), stderr)
 }
 
 pub(crate) fn parse_devices_long(
@@ -625,7 +624,7 @@ pub(crate) fn parse_devices_long(
     stderr: &mut dyn Write,
 ) -> Result<(), i32> {
     let raw = if let Some(v) = inline {
-        v.to_string()
+        v.into()
     } else if ps.i + 1 >= ps.args.len() {
         let name = ps.name;
         let _ = writeln!(stderr, "{name}: option '--devices' requires an argument");
@@ -635,7 +634,7 @@ pub(crate) fn parse_devices_long(
         ps.i += 1;
         ps.args[ps.i].clone()
     };
-    set_devices(ps, &raw, stderr)
+    set_devices(ps, &raw.to_string_lossy(), stderr)
 }
 
 /// `--include` is not implemented. Reject the argument exactly as written.

@@ -1,35 +1,41 @@
-pub(crate) fn file_excluded(path: &str, patterns: &[String], command_line: bool) -> bool {
+pub(crate) fn file_excluded(
+    path: impl AsRef<[u8]>,
+    patterns: &[impl AsRef<[u8]>],
+    command_line: bool,
+) -> bool {
     if patterns.is_empty() {
         return false;
     }
-    let path = trim_slashes(path);
+    let path = trim_slashes(path.as_ref());
     if command_line {
         suffixes(path).any(|suffix| {
             patterns
                 .iter()
-                .any(|pat| glob_match(pat.as_bytes(), suffix.as_bytes()))
+                .any(|pat| glob_match(pat.as_ref(), suffix))
         })
     } else {
         let base = basename(path);
         patterns
             .iter()
-            .any(|pat| glob_match(pat.as_bytes(), base.as_bytes()))
+            .any(|pat| glob_match(pat.as_ref(), base))
     }
 }
 
-fn trim_slashes(path: &str) -> &str {
-    let trimmed = path.trim_end_matches('/');
-    if trimmed.is_empty() { "/" } else { trimmed }
+fn trim_slashes(path: &[u8]) -> &[u8] {
+    match path.iter().rposition(|&b| b != b'/') {
+        Some(last) => &path[..=last],
+        None => b"/",
+    }
 }
 
-fn basename(path: &str) -> &str {
-    path.rsplit('/').next().unwrap_or(path)
+fn basename(path: &[u8]) -> &[u8] {
+    path.rsplit(|&b| b == b'/').next().unwrap_or(path)
 }
 
-fn suffixes(path: &str) -> impl Iterator<Item = &str> {
+fn suffixes(path: &[u8]) -> impl Iterator<Item = &[u8]> {
     let mut idx = Vec::new();
     idx.push(0);
-    for (i, b) in path.bytes().enumerate() {
+    for (i, &b) in path.iter().enumerate() {
         if b == b'/' && i + 1 < path.len() {
             idx.push(i + 1);
         }

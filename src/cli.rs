@@ -1,12 +1,14 @@
+use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::{self, Read, Write};
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::Path;
 use std::process;
 
 use crate::files::{Job, os_message, report_io, visit};
 use crate::regex;
 
-fn program_name(args: &[String]) -> String {
+fn program_name(args: &[OsString]) -> String {
     args.first()
         .map(|p| {
             Path::new(p)
@@ -27,9 +29,9 @@ pub(crate) fn help_text() -> &'static str {
 }
 
 pub(crate) struct Pat {
-    pub(crate) text: String,
+    pub(crate) text: Vec<u8>,
     /// Set for `-f` / `--file`: the file name and a 1-based line number.
-    pub(crate) from_file: Option<(String, u32)>,
+    pub(crate) from_file: Option<(OsString, u32)>,
 }
 
 /// What to do once a read buffer contains a NUL.
@@ -71,9 +73,9 @@ pub(crate) struct Cfg {
     /// Each pattern is matched on its own. Joining `-f` patterns into one
     /// alternation is quadratic in the pattern count (GNU grep bug 82134).
     pub(crate) patterns: Vec<Pat>,
-    pub(crate) files: Vec<String>,
+    pub(crate) files: Vec<OsString>,
     /// Globs from `--exclude` and `--exclude-from`, kept as separate strings.
-    pub(crate) excludes: Vec<String>,
+    pub(crate) excludes: Vec<Vec<u8>>,
     pub(crate) fixed: bool,
     pub(crate) extended: bool,
     pub(crate) ignore_case: bool,
@@ -149,7 +151,7 @@ pub(crate) struct Run {
     pub(crate) had_error: bool,
 }
 
-pub(crate) fn dispatch(args: &[String]) -> i32 {
+pub(crate) fn dispatch(args: &[OsString]) -> i32 {
     let stdin = io::stdin();
     let mut input = stdin.lock();
     let stdout = io::stdout();
@@ -165,26 +167,15 @@ pub(crate) fn dispatch(args: &[String]) -> i32 {
     code
 }
 
-pub(crate) fn drive(
-    args: &[String],
+pub(crate) fn drive<S: AsRef<OsStr>>(
+    args: &[S],
     stdin: &mut dyn Read,
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> i32 {
-    match scan_help_version(args, stderr) {
-        Ok(Some(EarlyExit::Help)) => {
-            let _ = stdout.write_all(help_text().as_bytes());
-            return 0;
-        }
-        Ok(Some(EarlyExit::Version)) => {
-            let _ = stdout.write_all(version_text().as_bytes());
-            return 0;
-        }
-        Ok(None) => {}
-        Err(code) => return code,
-    }
-    let name = program_name(args);
-    let cfg = match parse_args(args, &name, stdin, stderr) {
+    let args: Vec<OsString> = args.iter().map(|a| a.as_ref().to_owned()).collect();
+    let name = program_name(&args);
+    let cfg = match parse_args(&args, &name, stdin, stdout, stderr) {
         Ok(cfg) => cfg,
         Err(code) => return code,
     };
@@ -292,9 +283,10 @@ fn skip_operands(cfg: &Cfg) -> bool {
 }
 
 fn parse_args(
-    args: &[String],
+    args: &[OsString],
     name: &str,
     stdin: &mut dyn Read,
+    stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> Result<Cfg, i32> {
     let cfg = Cfg {
@@ -348,6 +340,7 @@ fn parse_args(
         ctx_default: None,
         group_sep: None,
         matcher: None,
+        info: None,
     };
     while ps.i < ps.args.len() {
         let a = ps.args[ps.i].clone();
@@ -356,12 +349,13 @@ fn parse_args(
             ps.i += 1;
             continue;
         }
-        if !ps.options_done && a.starts_with("--") {
+        let raw = a.as_bytes();
+        if !ps.options_done && raw.starts_with(b"--") {
             parse_long(&a, &mut ps, stdin, stderr)?;
-        } else if !ps.options_done && a.starts_with('-') && a != "-" {
+        } else if !ps.options_done && raw.starts_with(b"-") && a != "-" {
             parse_short(&a, &mut ps, stdin, stderr)?;
         } else if !ps.got_pattern {
-            push_pats(&mut ps.cfg.patterns, &a);
+            push_pats(&mut ps.cfg.patterns, raw);
             ps.got_pattern = true;
         } else {
             ps.cfg.files.push(a);
@@ -375,8 +369,14 @@ fn parse_args(
         ctx_after,
         ctx_default,
         group_sep,
+        info,
         ..
     } = ps;
+    // Only now, so that a bad option anywhere on the line is still an error.
+    if let Some(text) = info {
+        let _ = stdout.write_all(text.as_bytes());
+        return Err(0);
+    }
     cfg.context = ctx_before.is_some() || ctx_after.is_some() || ctx_default.is_some();
     if cfg.context {
         cfg.before = ctx_before.unwrap_or(ctx_default.unwrap_or(0));
@@ -390,16 +390,16 @@ fn parse_args(
     }
     if cfg.files.is_empty() {
         if cfg.recursive {
-            cfg.files.push(".".to_string());
+            cfg.files.push(".".into());
         } else {
-            cfg.files.push("-".to_string());
+            cfg.files.push("-".into());
         }
     }
     Ok(cfg)
 }
 
 pub(crate) struct Parse<'a> {
-    pub(crate) args: &'a [String],
+    pub(crate) args: &'a [OsString],
     pub(crate) i: usize,
     pub(crate) name: &'a str,
     pub(crate) cfg: Cfg,
@@ -414,6 +414,8 @@ pub(crate) struct Parse<'a> {
     /// `Some(None)` is `--no-group-separator`. `Some(Some(bytes))` is a custom separator.
     pub(crate) group_sep: Option<Option<Vec<u8>>>,
     matcher: Option<Matcher>,
+    /// Text to print instead of searching. `--version` beats `--help`.
+    info: Option<&'static str>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -534,58 +536,6 @@ fn resolve_long(body: &str) -> LongHit<'static> {
     }
 }
 
-enum EarlyExit {
-    Help,
-    Version,
-}
-
-/// `--help` and `--version` are recognized anywhere before `--`, including a
-/// unique prefix. An attached value is an error. Help wins over version.
-fn scan_help_version(args: &[String], stderr: &mut dyn Write) -> Result<Option<EarlyExit>, i32> {
-    let name = program_name(args);
-    let mut version = false;
-    let mut version_value = false;
-    for arg in args.iter().skip(1) {
-        if arg == "--" {
-            break;
-        }
-        if arg == "-V" {
-            version = true;
-            continue;
-        }
-        let Some(rest) = arg.strip_prefix("--") else {
-            continue;
-        };
-        let (body, inline) = match rest.split_once('=') {
-            Some((body, val)) => (body, Some(val)),
-            None => (rest, None),
-        };
-        let LongHit::One(opt) = resolve_long(body) else {
-            continue;
-        };
-        if opt.name == "help" {
-            if inline.is_some() {
-                return Err(denies_argument(&name, opt.name, stderr));
-            }
-            return Ok(Some(EarlyExit::Help));
-        }
-        if opt.name == "version" {
-            if inline.is_some() {
-                version_value = true;
-            } else {
-                version = true;
-            }
-        }
-    }
-    if version_value {
-        return Err(denies_argument(&name, "version", stderr));
-    }
-    if version {
-        return Ok(Some(EarlyExit::Version));
-    }
-    Ok(None)
-}
-
 fn ambiguous_opt(name: &str, written: &str, opts: &[&LongOpt], stderr: &mut dyn Write) -> i32 {
     let mut list = String::new();
     for (i, opt) in opts.iter().enumerate() {
@@ -670,16 +620,17 @@ fn apply_matcher_name(ps: &mut Parse<'_>, raw: &str, stderr: &mut dyn Write) -> 
 }
 
 fn parse_long(
-    a: &str,
+    raw: &OsStr,
     ps: &mut Parse<'_>,
     stdin: &mut dyn Read,
     stderr: &mut dyn Write,
 ) -> Result<(), i32> {
-    let rest = a.strip_prefix("--").unwrap_or(a);
-    let (body, inline) = match rest.split_once('=') {
-        Some((name, val)) => (name, Some(val.to_string())),
-        None => (rest, None),
-    };
+    let a = &*raw.to_string_lossy();
+    let mut parts = raw.as_bytes()[2..].splitn(2, |&b| b == b'=');
+    let body = &*parts.next().map(String::from_utf8_lossy).unwrap_or_default();
+    // The bytes as given, and as text for the options that take a word.
+    let value = parts.next().map(|v| OsStr::from_bytes(v).to_owned());
+    let inline = value.as_ref().map(|v| v.to_string_lossy());
     let opt = match resolve_long(body) {
         LongHit::Unknown => return Err(unknown_long(ps.name, a, stderr)),
         LongHit::Ambiguous(opts) => {
@@ -691,22 +642,26 @@ fn parse_long(
         return Err(denies_argument(ps.name, opt.name, stderr));
     }
     match opt.name {
+        "help" => {
+            ps.info.get_or_insert(help_text());
+        }
+        "version" => ps.info = Some(version_text()),
         "exclude-from" => {
-            let path = need_val(inline, ps, "exclude-from", stderr)?;
+            let path = need_val(value, ps, "exclude-from", stderr)?;
             let lines = read_list_once(&path, ps.name, stdin, stderr, ps.cfg.no_messages)?;
             ps.cfg.excludes.extend(lines);
         }
         "exclude" => {
-            let pat = need_val(inline, ps, "exclude", stderr)?;
-            push_patterns(&mut ps.cfg.excludes, &pat);
+            let pat = need_val(value, ps, "exclude", stderr)?;
+            push_patterns(&mut ps.cfg.excludes, pat.as_bytes());
         }
         "regexp" => {
-            let pat = need_val(inline, ps, "regexp", stderr)?;
-            push_pats(&mut ps.cfg.patterns, &pat);
+            let pat = need_val(value, ps, "regexp", stderr)?;
+            push_pats(&mut ps.cfg.patterns, pat.as_bytes());
             ps.got_pattern = true;
         }
         "file" => {
-            let path = need_val(inline, ps, "file", stderr)?;
+            let path = need_val(value, ps, "file", stderr)?;
             let lines = read_list_once(&path, ps.name, stdin, stderr, ps.cfg.no_messages)?;
             push_file_pats(&mut ps.cfg.patterns, &path, lines);
             ps.got_pattern = true;
@@ -723,20 +678,20 @@ fn parse_long(
         "only-matching" => ps.cfg.only_matching = true,
         "byte-offset" => ps.cfg.byte_offset = true,
         "after-context" => {
-            let v = need_val(inline, ps, "after-context", stderr)?;
+            let v = need_val(value, ps, "after-context", stderr)?;
             ps.ctx_after = Some(context_num(ps.name, &v, stderr)?);
         }
         "before-context" => {
-            let v = need_val(inline, ps, "before-context", stderr)?;
+            let v = need_val(value, ps, "before-context", stderr)?;
             ps.ctx_before = Some(context_num(ps.name, &v, stderr)?);
         }
         "context" => {
-            let v = need_val(inline, ps, "context", stderr)?;
+            let v = need_val(value, ps, "context", stderr)?;
             ps.ctx_default = Some(context_num(ps.name, &v, stderr)?);
         }
         "group-separator" => {
-            let v = need_val(inline, ps, "group-separator", stderr)?;
-            ps.group_sep = Some(Some(v.into_bytes()));
+            let v = need_val(value, ps, "group-separator", stderr)?;
+            ps.group_sep = Some(Some(v.into_vec()));
         }
         "no-group-separator" => ps.group_sep = Some(None),
         "word-regexp" => ps.cfg.whole_word = true,
@@ -768,8 +723,8 @@ fn parse_long(
         // An attached value is rejected before this arm. `--binar` is ambiguous.
         "binary" => {}
         "binary-files" => {
-            let v = need_binary_files(inline, ps, stderr)?;
-            ps.cfg.binary = match v.as_str() {
+            let v = need_binary_files(value, ps, stderr)?;
+            ps.cfg.binary = match &*v.to_string_lossy() {
                 "binary" => BinaryMode::Binary,
                 "text" => BinaryMode::Text,
                 "without-match" => BinaryMode::WithoutMatch,
@@ -817,12 +772,14 @@ fn parse_long(
 }
 
 fn parse_short(
-    a: &str,
+    raw: &OsStr,
     ps: &mut Parse<'_>,
     stdin: &mut dyn Read,
     stderr: &mut dyn Write,
 ) -> Result<(), i32> {
-    let chars: Vec<char> = a[1..].chars().collect();
+    let a = &*raw.to_string_lossy();
+    // One `char` per byte. `short_val` turns them back into the same bytes.
+    let chars: Vec<char> = raw.as_bytes()[1..].iter().map(|&b| b.into()).collect();
     let mut k = 0;
     while k < chars.len() {
         match chars[k] {
@@ -832,7 +789,7 @@ fn parse_short(
             'P' => return Err(perl_unsupported(ps.name, stderr)),
             'X' => {
                 let raw = short_val(&chars, k, ps, "X", stderr)?;
-                apply_matcher_name(ps, &raw, stderr)?;
+                apply_matcher_name(ps, &raw.to_string_lossy(), stderr)?;
                 break;
             }
             'i' => ps.cfg.ignore_case = true,
@@ -871,6 +828,7 @@ fn parse_short(
                 crate::search::parse_null_data_short(ps, a, None, stderr)?;
             }
             'a' => ps.cfg.binary = BinaryMode::Text,
+            'V' => ps.info = Some(version_text()),
             // `-U` is a no-op on Unix. It does not strip CR, and the cluster continues.
             'U' => {}
 
@@ -902,7 +860,7 @@ fn parse_short(
             }
             'e' => {
                 let pat = short_val(&chars, k, ps, "e", stderr)?;
-                push_pats(&mut ps.cfg.patterns, &pat);
+                push_pats(&mut ps.cfg.patterns, pat.as_bytes());
                 ps.got_pattern = true;
                 break;
             }
@@ -942,21 +900,21 @@ pub(crate) fn short_val(
     ps: &mut Parse<'_>,
     opt: &str,
     stderr: &mut dyn Write,
-) -> Result<String, i32> {
-    let rest: String = chars[k + 1..].iter().collect();
+) -> Result<OsString, i32> {
+    let rest: Vec<u8> = chars[k + 1..].iter().map(|&c| c as u8).collect();
     if rest.is_empty() {
         need_val(None, ps, opt, stderr)
     } else {
-        Ok(rest)
+        Ok(OsString::from_vec(rest))
     }
 }
 
 pub(crate) fn need_val(
-    inline: Option<String>,
+    inline: Option<OsString>,
     ps: &mut Parse<'_>,
     opt: &str,
     stderr: &mut dyn Write,
-) -> Result<String, i32> {
+) -> Result<OsString, i32> {
     if let Some(v) = inline {
         return Ok(v);
     }
@@ -975,10 +933,10 @@ pub(crate) fn need_val(
 
 /// GNU's missing-argument text for this option is not the short-option form.
 fn need_binary_files(
-    inline: Option<String>,
+    inline: Option<OsString>,
     ps: &mut Parse<'_>,
     stderr: &mut dyn Write,
-) -> Result<String, i32> {
+) -> Result<OsString, i32> {
     if let Some(v) = inline {
         return Ok(v);
     }
@@ -995,7 +953,8 @@ fn need_binary_files(
     Ok(ps.args[ps.i].clone())
 }
 
-fn context_num(name: &str, raw: &str, stderr: &mut dyn Write) -> Result<u64, i32> {
+fn context_num(name: &str, raw: &OsStr, stderr: &mut dyn Write) -> Result<u64, i32> {
+    let raw = raw.to_string_lossy();
     if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
         let _ = writeln!(stderr, "{name}: {raw}: invalid context length argument");
         return Err(2);
@@ -1015,22 +974,18 @@ pub(crate) fn bad_opt(name: &str, opt: &str, stderr: &mut dyn Write) -> i32 {
     2
 }
 
-fn push_pats(dst: &mut Vec<Pat>, raw: &str) {
-    let mut texts = Vec::new();
-    push_patterns(&mut texts, raw);
-    for text in texts {
-        dst.push(Pat {
-            text,
-            from_file: None,
-        });
-    }
+fn push_pats(dst: &mut Vec<Pat>, raw: &[u8]) {
+    dst.extend(raw.split(|&b| b == b'\n').map(|text| Pat {
+        text: text.to_vec(),
+        from_file: None,
+    }));
 }
 
-fn push_file_pats(dst: &mut Vec<Pat>, path: &str, lines: Vec<String>) {
+fn push_file_pats(dst: &mut Vec<Pat>, path: &OsStr, lines: Vec<Vec<u8>>) {
     for (n, text) in lines.into_iter().enumerate() {
         dst.push(Pat {
             text,
-            from_file: Some((path.to_string(), (n as u32) + 1)),
+            from_file: Some((path.to_owned(), (n as u32) + 1)),
         });
     }
 }
@@ -1044,7 +999,7 @@ fn compile_patterns(
     let mut errors: Vec<(&Pat, regex::CompileError)> = Vec::new();
     let mut warnings = Vec::new();
     for pat in &cfg.patterns {
-        match regex::compile(pat.text.as_bytes(), cfg.extended) {
+        match regex::compile(&pat.text, cfg.extended) {
             Ok(re) => {
                 for w in re.warnings() {
                     warnings.push(w.message());
@@ -1056,19 +1011,21 @@ fn compile_patterns(
     }
     if !errors.is_empty() {
         // A second `-f` file that repeats a bad pattern is not reported again.
-        let mut reported: Vec<&str> = Vec::new();
+        let mut reported: Vec<&[u8]> = Vec::new();
         for (pat, err) in &errors {
-            if reported.contains(&pat.text.as_str()) {
+            if reported.contains(&pat.text.as_slice()) {
                 continue;
             }
-            reported.push(pat.text.as_str());
+            reported.push(pat.text.as_slice());
             for w in &err.warnings {
                 let _ = writeln!(stderr, "{name}: warning: {}", w.message());
             }
             if err.message == "stack overflow" {
                 let _ = writeln!(stderr, "{name}: stack overflow");
             } else if let Some((file, line)) = &pat.from_file {
-                let _ = writeln!(stderr, "{name}: {file}:{line}: {}", err.message);
+                let _ = write!(stderr, "{name}: ");
+                let _ = stderr.write_all(file.as_bytes());
+                let _ = writeln!(stderr, ":{line}: {}", err.message);
             } else {
                 let _ = writeln!(stderr, "{name}: {}", err.message);
             }
@@ -1082,34 +1039,19 @@ fn compile_patterns(
 }
 
 /// A newline separates patterns. Text that ends in a newline gains one empty
-/// pattern. A lone newline is one empty pattern and matches every line.
-fn push_patterns(dst: &mut Vec<String>, raw: &str) {
-    if raw.is_empty() {
-        dst.push(String::new());
-        return;
-    }
-    let mut start = 0;
-    for (i, b) in raw.bytes().enumerate() {
-        if b == b'\n' {
-            dst.push(raw[start..i].to_string());
-            start = i + 1;
-        }
-    }
-    if start < raw.len() {
-        dst.push(raw[start..].to_string());
-    } else if raw.len() > 1 {
-        dst.push(String::new());
-    }
+/// pattern, which matches every line.
+fn push_patterns(dst: &mut Vec<Vec<u8>>, raw: &[u8]) {
+    dst.extend(raw.split(|&b| b == b'\n').map(<[u8]>::to_vec));
 }
 
 /// Read every byte of `path` exactly once. `-` is stdin and is not reopened.
 fn read_list_once(
-    path: &str,
+    path: &OsStr,
     name: &str,
     stdin: &mut dyn Read,
     stderr: &mut dyn Write,
     no_messages: bool,
-) -> Result<Vec<String>, i32> {
+) -> Result<Vec<Vec<u8>>, i32> {
     let mut buf = Vec::new();
     let read = if path == "-" {
         stdin.read_to_end(&mut buf)
@@ -1126,16 +1068,12 @@ fn read_list_once(
         report_io(name, path, &err, no_messages, stderr);
         return Err(2);
     }
-    let text = String::from_utf8_lossy(&buf);
-    Ok(lines_from(&text))
+    Ok(lines_from(&buf))
 }
 
-pub(crate) fn lines_from(text: &str) -> Vec<String> {
-    if text.is_empty() {
-        return Vec::new();
-    }
-    text.split_inclusive('\n')
-        .map(|line| line.strip_suffix('\n').unwrap_or(line).to_string())
+pub(crate) fn lines_from(text: &[u8]) -> Vec<Vec<u8>> {
+    text.split_inclusive(|&b| b == b'\n')
+        .map(|line| line.strip_suffix(b"\n").unwrap_or(line).to_vec())
         .collect()
 }
 
@@ -1200,6 +1138,67 @@ Try 'grep --help' for more information.\n"
             (code, out.as_slice(), err.as_slice()),
             (0, b"foo\n".as_slice(), b"" as &[u8])
         );
+    }
+
+    fn run_raw(args: &[&[u8]], stdin: &[u8]) -> (i32, Vec<u8>, Vec<u8>) {
+        let args: Vec<&OsStr> = args.iter().map(|a| OsStr::from_bytes(a)).collect();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = drive(&args, &mut Cursor::new(stdin), &mut out, &mut err);
+        (code, out, err)
+    }
+
+    #[test]
+    fn bytes_that_are_not_utf8_survive() {
+        let dir = std::env::temp_dir().join(format!("grep-rs-raw-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join(OsStr::from_bytes(b"n\x81"));
+        let pats = dir.join("pats");
+        std::fs::write(&file, b"a\x81b\nc\n").unwrap();
+        std::fs::write(&pats, b"\x81\n").unwrap();
+        let (file, pats) = (file.as_os_str().as_bytes(), pats.as_os_str().as_bytes());
+        let stdin = b"a\x81b\nc\n";
+
+        let hits: [&[&[u8]]; 7] = [
+            &[b"grep", b"\x81"],
+            &[b"grep", b"[\x80-\x82]"],
+            &[b"grep", b"-F", b"-e\x81"],
+            &[b"grep", b"--regexp=\x81b"],
+            &[b"grep", b"-f", pats],
+            &[b"grep", b"-Ff", pats],
+            &[b"grep", b"-h", b"a.b", file],
+        ];
+        for args in hits {
+            let (code, out, err) = run_raw(args, stdin);
+            assert_eq!((code, out.as_slice()), (0, b"a\x81b\n".as_slice()), "{args:?} {err:?}");
+        }
+        let (code, out, _) = run_raw(&[b"grep", b"-l", b"c", file], b"");
+        assert_eq!((code, out), (0, [file, b"\n"].concat()));
+        let (code, out, _) = run_raw(&[b"grep", b"-Hc", b"c", file], b"");
+        assert_eq!((code, out), (0, [file, b":1\n"].concat()));
+        let (code, _, err) = run_raw(&[b"grep", b"x", b"no\xff"], b"");
+        let want = b"grep: no\xff: No such file or directory\n";
+        assert_eq!((code, err.as_slice()), (2, want.as_slice()));
+        let glob = [b"--exclude=*".as_slice(), b"\x81"].concat();
+        let (code, out, _) = run_raw(&[b"grep", &glob, b"c", file], b"");
+        assert_eq!((code, out.as_slice()), (1, b"".as_slice()));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn help_and_version_are_options_only_where_options_are() {
+        for word in ["--help", "--version", "-V"] {
+            let line = format!("{word}\n");
+            for args in [vec!["grep", "-e", word], vec!["grep", "--", word]] {
+                let (code, out, _) = run_grep_bytes(&args, line.as_bytes());
+                assert_eq!((code, out.as_slice()), (0, line.as_bytes()), "{args:?}");
+            }
+        }
+        assert_eq!(run_grep_bytes(&["grep", "x", "--help"], b"").1, help_text().as_bytes());
+        let (code, out, _) = run_grep_bytes(&["grep", "--help", "-V"], b"");
+        assert_eq!((code, out.as_slice()), (0, version_text().as_bytes()));
+        let (code, out, _) = run_grep_bytes(&["grep", "-V", "--no-such-option"], b"");
+        assert_eq!((code, out.as_slice()), (2, b"".as_slice()));
     }
 
     #[test]

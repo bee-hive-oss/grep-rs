@@ -1,6 +1,8 @@
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
+use std::ffi::{OsStr, OsString};
 use std::io::{self, Write};
+use std::os::unix::ffi::OsStrExt;
 
 use crate::cli::Cfg;
 use crate::regex;
@@ -21,7 +23,7 @@ thread_local! {
 }
 
 struct WidthHit {
-    name: String,
+    name: OsString,
     line_numbers: bool,
     width: usize,
 }
@@ -47,7 +49,7 @@ fn decimal_digits(n: u64) -> usize {
 
 /// Regular-file size, if this name is a path GNU would take `st_size` from.
 /// `(standard input)` is the label `visit` uses, not a path.
-fn usable_file_len(name: &str) -> Option<u64> {
+fn usable_file_len(name: &OsStr) -> Option<u64> {
     if name == "(standard input)" {
         return None;
     }
@@ -62,7 +64,7 @@ fn usable_file_len(name: &str) -> Option<u64> {
 /// GNU's `offset_width`: digits of the file size, plus one when `-n` is on
 /// so a size of `10^k - 1` still pads the origin-1 line number. Unknown
 /// sizes use the width of `intmax`.
-fn offset_width(name: &str, line_numbers: bool) -> usize {
+fn offset_width(name: &OsStr, line_numbers: bool) -> usize {
     WIDTH_CACHE.with(|slot| {
         let mut slot = slot.borrow_mut();
         if let Some(hit) = slot.as_ref()
@@ -82,7 +84,7 @@ fn offset_width(name: &str, line_numbers: bool) -> usize {
             None => UNKNOWN_OFFSET_WIDTH,
         };
         *slot = Some(WidthHit {
-            name: name.to_string(),
+            name: name.to_owned(),
             line_numbers,
             width,
         });
@@ -92,7 +94,7 @@ fn offset_width(name: &str, line_numbers: bool) -> usize {
 
 pub(crate) fn write_count(
     stdout: &mut dyn Write,
-    name: &str,
+    name: &OsStr,
     show_name: bool,
     null_names: bool,
     count: u64,
@@ -106,10 +108,10 @@ pub(crate) fn write_count(
 
 pub(crate) fn write_filename(
     stdout: &mut dyn Write,
-    name: &str,
+    name: &OsStr,
     null_names: bool,
 ) -> io::Result<()> {
-    write!(stdout, "{name}")?;
+    stdout.write_all(name.as_bytes())?;
     if null_names {
         stdout.write_all(&[0])
     } else {
@@ -117,8 +119,8 @@ pub(crate) fn write_filename(
     }
 }
 
-fn write_name_prefix(stdout: &mut dyn Write, name: &str, null_names: bool) -> io::Result<()> {
-    write!(stdout, "{name}")?;
+fn write_name_prefix(stdout: &mut dyn Write, name: &OsStr, null_names: bool) -> io::Result<()> {
+    stdout.write_all(name.as_bytes())?;
     if null_names {
         stdout.write_all(&[0])
     } else {
@@ -128,7 +130,7 @@ fn write_name_prefix(stdout: &mut dyn Write, name: &str, null_names: bool) -> io
 
 #[derive(Clone, Copy)]
 pub(crate) struct LineHead<'a> {
-    pub(crate) name: &'a str,
+    pub(crate) name: &'a OsStr,
     pub(crate) show_name: bool,
     pub(crate) lineno: Option<u64>,
     pub(crate) byte_off: Option<u64>,
@@ -144,7 +146,7 @@ pub(crate) fn write_line(
 ) -> io::Result<()> {
     let sep = if head.selected { b':' } else { b'-' };
     if head.show_name {
-        write!(stdout, "{}", head.name)?;
+        stdout.write_all(head.name.as_bytes())?;
         if head.null_names {
             stdout.write_all(&[0])?;
         } else {
@@ -219,7 +221,7 @@ pub(crate) struct Held {
 /// One file's context window. The ring keeps at most `-B` unseen lines, so a
 /// huge `-B` stays bounded by the lines actually read.
 pub(crate) struct CtxOut<'a> {
-    pub(crate) name: &'a str,
+    pub(crate) name: &'a OsStr,
     pub(crate) show_name: bool,
     pub(crate) cfg: &'a Cfg,
     pub(crate) ring: VecDeque<Held>,
