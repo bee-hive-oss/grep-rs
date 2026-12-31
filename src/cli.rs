@@ -696,7 +696,7 @@ fn parse_long(
         "version" => ps.info = Some(version_text()),
         "exclude-from" => {
             let path = need_val(value, ps, "exclude-from", stderr)?;
-            let lines = read_list_once(&path, ps.name, stdin, stderr, ps.cfg.no_messages)?;
+            let lines = read_list_once(&path, ps.name, stdin, stderr)?;
             ps.cfg.excludes.extend(lines);
         }
         "exclude" => {
@@ -710,7 +710,7 @@ fn parse_long(
         }
         "file" => {
             let path = need_val(value, ps, "file", stderr)?;
-            let lines = read_list_once(&path, ps.name, stdin, stderr, ps.cfg.no_messages)?;
+            let lines = read_list_once(&path, ps.name, stdin, stderr)?;
             push_file_pats(&mut ps.cfg.patterns, &path, lines);
             ps.got_pattern = true;
         }
@@ -914,7 +914,7 @@ fn parse_short(
             }
             'f' => {
                 let path = short_val(&chars, k, ps, "f", stderr)?;
-                let lines = read_list_once(&path, ps.name, stdin, stderr, ps.cfg.no_messages)?;
+                let lines = read_list_once(&path, ps.name, stdin, stderr)?;
                 push_file_pats(&mut ps.cfg.patterns, &path, lines);
                 ps.got_pattern = true;
                 break;
@@ -1130,7 +1130,6 @@ fn read_list_once(
     name: &str,
     stdin: &mut dyn Read,
     stderr: &mut dyn Write,
-    no_messages: bool,
 ) -> Result<Vec<Vec<u8>>, i32> {
     let mut buf = Vec::new();
     let read = if path == "-" {
@@ -1139,13 +1138,13 @@ fn read_list_once(
         match File::open(path) {
             Ok(mut file) => file.read_to_end(&mut buf),
             Err(err) => {
-                report_io(name, path, &err, no_messages, stderr);
+                report_io(name, path, &err, false, stderr);
                 return Err(2);
             }
         }
     };
     if let Err(err) = read {
-        report_io(name, path, &err, no_messages, stderr);
+        report_io(name, path, &err, false, stderr);
         return Err(2);
     }
     Ok(lines_from(&buf))
@@ -1395,6 +1394,15 @@ Try 'grep --help' for more information.\n"
         // No character, so nothing that stands for one matches it.
         for pattern in [".", "[^x]", r"\W"] {
             assert_eq!(run_utf8(&["grep", "-a", pattern], b"\xff\n").0, 1, "{pattern}");
+        }
+    }
+
+    #[test]
+    fn dash_s_still_names_an_unreadable_pattern_file() {
+        for option in ["-f", "--exclude-from"] {
+            let (code, _, err) = run_grep_bytes(&["grep", "-s", option, "no-such", "a"], b"");
+            assert_eq!(code, 2);
+            assert_eq!(err, b"grep: no-such: No such file or directory\n");
         }
     }
 
