@@ -343,6 +343,26 @@ pub(crate) fn parse_devices_long(
     set_devices(ps, &raw, stderr)
 }
 
+/// `--include` is not implemented. Reject the argument exactly as written.
+pub(crate) fn parse_include_long(
+    ps: &mut crate::cli::Parse<'_>,
+    arg: &str,
+    _inline: Option<&str>,
+    stderr: &mut dyn Write,
+) -> Result<(), i32> {
+    Err(crate::cli::bad_opt(ps.name, arg, stderr))
+}
+
+/// `--exclude-dir` is not implemented. Reject the argument exactly as written.
+pub(crate) fn parse_exclude_dir_long(
+    ps: &mut crate::cli::Parse<'_>,
+    arg: &str,
+    _inline: Option<&str>,
+    stderr: &mut dyn Write,
+) -> Result<(), i32> {
+    Err(crate::cli::bad_opt(ps.name, arg, stderr))
+}
+
 #[cfg(test)]
 mod tests {
     use std::io::Cursor;
@@ -594,5 +614,26 @@ Try 'grep --help' for more information.\n"
 Usage: grep [OPTION]... PATTERNS [FILE]...\n\
 Try 'grep --help' for more information.\n"
         );
+    }
+
+    fn unrecognized(opt: &str) -> Vec<u8> {
+        format!("grep: unrecognized option '{opt}'\nTry 'grep --help' for more information.\n")
+            .into_bytes()
+    }
+
+    #[test]
+    fn include_and_exclude_dir_hooks_still_reject() {
+        let with_pattern = ["--include=*.txt", "--exclude-dir=sub", "--exclude-dir"];
+        for arg in with_pattern {
+            let (code, out, err) = run(&["grep", arg, "a"], b"a\n");
+            assert_eq!(code, 2, "{arg}");
+            assert!(out.is_empty(), "{arg} {out:?}");
+            assert_eq!(err, unrecognized(arg), "{arg}");
+        }
+        // A missing value must not be read as the next argument.
+        let (code, out, err) = run(&["grep", "--include"], b"a\n");
+        assert_eq!(code, 2);
+        assert!(out.is_empty(), "{out:?}");
+        assert_eq!(err, unrecognized("--include"));
     }
 }

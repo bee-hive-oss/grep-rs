@@ -822,6 +822,27 @@ pub(crate) fn parse_max_count_long(
     set_max_count(ps, &raw, stderr)
 }
 
+/// `-z` is not implemented. Reject it as an unknown short option, and do not
+/// consume the rest of the cluster or the next argument.
+pub(crate) fn parse_null_data_short(
+    ps: &mut crate::cli::Parse<'_>,
+    _arg: &str,
+    _inline: Option<&str>,
+    stderr: &mut dyn Write,
+) -> Result<(), i32> {
+    Err(crate::cli::bad_opt(ps.name, "-z", stderr))
+}
+
+/// `--null-data` is not implemented. Reject the argument exactly as written.
+pub(crate) fn parse_null_data_long(
+    ps: &mut crate::cli::Parse<'_>,
+    arg: &str,
+    _inline: Option<&str>,
+    stderr: &mut dyn Write,
+) -> Result<(), i32> {
+    Err(crate::cli::bad_opt(ps.name, arg, stderr))
+}
+
 #[cfg(test)]
 mod tests {
     use std::io::Cursor;
@@ -960,5 +981,28 @@ Try 'grep --help' for more information.\n"
         assert_eq!(code, 0);
         assert_eq!(out, b"a\na\n");
         assert!(err.is_empty());
+    }
+
+    fn unrecognized(opt: &str) -> Vec<u8> {
+        format!("grep: unrecognized option '{opt}'\nTry 'grep --help' for more information.\n")
+            .into_bytes()
+    }
+
+    #[test]
+    fn null_data_hooks_still_reject() {
+        let cases = [
+            ("-z", "-z"),
+            ("-nz", "-z"),
+            ("-za", "-z"),
+            ("--null-data", "--null-data"),
+            ("--null-data=x", "--null-data=x"),
+            ("--null-d", "--null-d"),
+        ];
+        for (arg, shown) in cases {
+            let (code, out, err) = run(&["grep", arg, "a"], b"a\nb\n");
+            assert_eq!(code, 2, "{arg}");
+            assert!(out.is_empty(), "{arg} {out:?}");
+            assert_eq!(err, unrecognized(shown), "{arg}");
+        }
     }
 }

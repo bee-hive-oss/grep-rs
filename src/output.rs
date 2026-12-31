@@ -354,6 +354,36 @@ pub(crate) fn parse_initial_tab_long(
     Ok(())
 }
 
+/// `--label` is not implemented. Reject the argument exactly as written.
+pub(crate) fn parse_label_long(
+    ps: &mut crate::cli::Parse<'_>,
+    arg: &str,
+    _inline: Option<&str>,
+    stderr: &mut dyn std::io::Write,
+) -> Result<(), i32> {
+    Err(crate::cli::bad_opt(ps.name, arg, stderr))
+}
+
+/// `--line-buffered` is not implemented. Reject the argument exactly as written.
+pub(crate) fn parse_line_buffered_long(
+    ps: &mut crate::cli::Parse<'_>,
+    arg: &str,
+    _inline: Option<&str>,
+    stderr: &mut dyn std::io::Write,
+) -> Result<(), i32> {
+    Err(crate::cli::bad_opt(ps.name, arg, stderr))
+}
+
+/// `--color` and `--colour` are not implemented. Reject the argument as written.
+pub(crate) fn parse_color_long(
+    ps: &mut crate::cli::Parse<'_>,
+    arg: &str,
+    _inline: Option<&str>,
+    stderr: &mut dyn std::io::Write,
+) -> Result<(), i32> {
+    Err(crate::cli::bad_opt(ps.name, arg, stderr))
+}
+
 #[cfg(test)]
 mod tests {
     use std::io::Cursor;
@@ -573,5 +603,30 @@ mod tests {
 Usage: grep [OPTION]... PATTERNS [FILE]...\n\
 Try 'grep --help' for more information.\n"
         );
+    }
+
+    fn unrecognized(opt: &str) -> Vec<u8> {
+        format!("grep: unrecognized option '{opt}'\nTry 'grep --help' for more information.\n")
+            .into_bytes()
+    }
+
+    #[test]
+    fn label_line_buffered_and_color_hooks_still_reject() {
+        let args = [
+            "--label",
+            "--label=L",
+            "--line-buffered",
+            "--line-buffered=x",
+            "--color",
+            "--color=always",
+            "--colour=never",
+            "--lab=L",
+        ];
+        for arg in args {
+            let (code, out, err) = run(&["grep", arg, "a"], b"a\n");
+            assert_eq!(code, 2, "{arg}");
+            assert!(out.is_empty(), "{arg} {out:?}");
+            assert_eq!(err, unrecognized(arg), "{arg}");
+        }
     }
 }

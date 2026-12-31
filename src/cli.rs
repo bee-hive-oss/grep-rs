@@ -55,6 +55,17 @@ pub(crate) enum DirAction {
     Skip,
 }
 
+/// When `--color` / `--colour` would color matches.
+/// Nothing reads this until `--color` is implemented.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ColorWhen {
+    #[allow(dead_code)]
+    Always,
+    Never,
+    #[allow(dead_code)]
+    Auto,
+}
+
 pub(crate) struct Cfg {
     /// Each pattern is matched on its own. Joining `-f` patterns into one
     /// alternation is quadratic in the pattern count (GNU grep bug 82134).
@@ -110,6 +121,24 @@ pub(crate) struct Cfg {
     /// `-D skip`. The default reads devices.
     #[allow(dead_code)]
     pub(crate) devices_skip: bool,
+    /// `-z` / `--null-data`. Nothing reads this until `-z` is implemented.
+    #[allow(dead_code)]
+    pub(crate) null_data: bool,
+    /// `--label`. Nothing reads this until `--label` is implemented.
+    #[allow(dead_code)]
+    pub(crate) label: Option<String>,
+    /// `--line-buffered`. Nothing reads this until it is implemented.
+    #[allow(dead_code)]
+    pub(crate) line_buffered: bool,
+    /// `--color` / `--colour`. Nothing reads this until `--color` is implemented.
+    #[allow(dead_code)]
+    pub(crate) color: ColorWhen,
+    /// Globs from `--include`. Nothing reads this until `--include` is implemented.
+    #[allow(dead_code)]
+    pub(crate) includes: Vec<String>,
+    /// Globs from `--exclude-dir`. Nothing reads this until it is implemented.
+    #[allow(dead_code)]
+    pub(crate) exclude_dirs: Vec<String>,
 }
 
 pub(crate) struct Run {
@@ -224,6 +253,12 @@ fn parse_args(
         initial_tab: false,
         directories: DirAction::Read,
         devices_skip: false,
+        null_data: false,
+        label: None,
+        line_buffered: false,
+        color: ColorWhen::Never,
+        includes: Vec::new(),
+        exclude_dirs: Vec::new(),
     };
     let mut ps = Parse {
         args,
@@ -433,6 +468,25 @@ fn parse_long(
         "--devices" => {
             crate::files::parse_devices_long(ps, a, inline.as_deref(), stderr)?;
         }
+        // Exact names only. A prefix such as `--null-d` or `--lab=L` stays unrecognized.
+        "--null-data" => {
+            crate::search::parse_null_data_long(ps, a, inline.as_deref(), stderr)?;
+        }
+        "--label" => {
+            crate::output::parse_label_long(ps, a, inline.as_deref(), stderr)?;
+        }
+        "--line-buffered" => {
+            crate::output::parse_line_buffered_long(ps, a, inline.as_deref(), stderr)?;
+        }
+        "--color" | "--colour" => {
+            crate::output::parse_color_long(ps, a, inline.as_deref(), stderr)?;
+        }
+        "--include" => {
+            crate::files::parse_include_long(ps, a, inline.as_deref(), stderr)?;
+        }
+        "--exclude-dir" => {
+            crate::files::parse_exclude_dir_long(ps, a, inline.as_deref(), stderr)?;
+        }
         _ => return Err(bad_opt(ps.name, a, stderr)),
     }
     Ok(())
@@ -490,6 +544,9 @@ fn parse_short(
                 ps.cfg.files_with_matches = false;
             }
             'Z' => ps.cfg.null_names = true,
+            'z' => {
+                return crate::search::parse_null_data_short(ps, a, None, stderr);
+            }
             'a' => ps.cfg.binary = BinaryMode::Text,
             // `-U` is a no-op on Unix. It does not strip CR, and the cluster continues.
             'U' => {}
