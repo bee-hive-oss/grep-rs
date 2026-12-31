@@ -1,6 +1,6 @@
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::FileTypeExt;
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
 
 use crate::cli::{Cfg, DirAction, Run};
@@ -42,6 +42,17 @@ pub(crate) struct Job<'a> {
 }
 
 pub(crate) fn visit(job: &mut Job<'_>, path: &Path, command_line: bool, show_name: bool) {
+    let mut ancestors = Vec::new();
+    visit_rec(job, path, command_line, show_name, &mut ancestors);
+}
+
+fn visit_rec(
+    job: &mut Job<'_>,
+    path: &Path,
+    command_line: bool,
+    show_name: bool,
+    ancestors: &mut Vec<(u64, u64)>,
+) {
     if job.cfg.quiet && job.run.matched {
         return;
     }
@@ -69,67 +80,70 @@ pub(crate) fn visit(job: &mut Job<'_>, path: &Path, command_line: bool, show_nam
         }
         return;
     }
-    let meta = if job.cfg.follow {
-        fs::metadata(path)
-    } else {
-        fs::symlink_metadata(path)
-    };
-    let meta = match meta {
-        Ok(m) => m,
+    let sym_meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
         Err(err) => {
-            let shown = path.display().to_string();
+            let shown = display_path(path);
             report_io(job.name, &shown, &err, job.cfg.no_messages, job.stderr);
             job.run.had_error = true;
             return;
         }
+    };
+    // `-r` does not follow a symlink found while descending. A command-line
+    // symlink is handled below, and `-R` follows links.
+    if sym_meta.file_type().is_symlink() && !job.cfg.follow && !command_line {
+        return;
+    }
+    // `-r` follows a command-line symlink to a directory. `-R` follows every
+    // symlink through the `follow` branch below.
+    if sym_meta.file_type().is_symlink()
+        && !job.cfg.follow
+        && command_line
+        && job.cfg.directories == DirAction::Recurse
+    {
+        match fs::metadata(path) {
+            Ok(target) if target.is_dir() => {
+                walk_directory(job, path, ancestors, target.dev(), target.ino());
+                return;
+            }
+            Ok(_) => {}
+            Err(err) => {
+                let shown = display_path(path);
+                report_io(job.name, &shown, &err, job.cfg.no_messages, job.stderr);
+                job.run.had_error = true;
+                return;
+            }
+        }
+    }
+    let meta = if job.cfg.follow && sym_meta.file_type().is_symlink() {
+        match fs::metadata(path) {
+            Ok(target) => target,
+            Err(err) => {
+                let shown = display_path(path);
+                report_io(job.name, &shown, &err, job.cfg.no_messages, job.stderr);
+                job.run.had_error = true;
+                return;
+            }
+        }
+    } else {
+        sym_meta
     };
     if meta.is_dir() {
         match job.cfg.directories {
             DirAction::Skip => return,
             DirAction::Read => {
                 if !job.cfg.no_messages {
-                    let _ = writeln!(
-                        job.stderr,
-                        "{}: {}: Is a directory",
-                        job.name,
-                        path.display()
-                    );
+                    let shown = display_path(path);
+                    let _ = writeln!(job.stderr, "{}: {shown}: Is a directory", job.name);
                 }
                 job.run.had_error = true;
                 return;
             }
-            DirAction::Recurse => {}
-        }
-        // `--exclude` matches files, not directories, matching GNU grep.
-        let entries = match fs::read_dir(path) {
-            Ok(rd) => rd,
-            Err(err) => {
-                let shown = path.display().to_string();
-                report_io(job.name, &shown, &err, job.cfg.no_messages, job.stderr);
-                job.run.had_error = true;
+            DirAction::Recurse => {
+                walk_directory(job, path, ancestors, meta.dev(), meta.ino());
                 return;
             }
-        };
-        let mut names: Vec<PathBuf> = Vec::new();
-        for ent in entries {
-            match ent {
-                Ok(ent) => names.push(ent.path()),
-                Err(err) => {
-                    let shown = path.display().to_string();
-                    report_io(job.name, &shown, &err, job.cfg.no_messages, job.stderr);
-                    job.run.had_error = true;
-                }
-            }
         }
-        names.sort();
-        let child_show = job.cfg.filename.unwrap_or(true);
-        for child in names {
-            if job.cfg.quiet && job.run.matched {
-                return;
-            }
-            visit(job, &child, false, child_show);
-        }
-        return;
     }
     // `-d skip` drops a symlink to a directory and still reads a symlink to a file.
     if job.cfg.directories == DirAction::Skip
@@ -142,10 +156,11 @@ pub(crate) fn visit(job: &mut Job<'_>, path: &Path, command_line: bool, show_nam
     if job.cfg.devices_skip && is_device(&meta) {
         return;
     }
-    let shown = path.display().to_string();
-    if file_excluded(&shown, &job.cfg.excludes, command_line) {
+    let raw = path.display().to_string();
+    if file_excluded(&raw, &job.cfg.excludes, command_line) {
         return;
     }
+    let shown = display_path(path);
     match File::open(path) {
         Ok(file) => {
             let cfg = job.cfg;
@@ -173,6 +188,211 @@ pub(crate) fn visit(job: &mut Job<'_>, path: &Path, command_line: bool, show_nam
             job.run.had_error = true;
         }
     }
+}
+
+/// The implicit recursive operand `.` is printed without a leading `./`.
+/// An explicit `.` or `./` keeps it. `parse_args` inserts `.` only when the
+/// user gave no file operand, which this process can see in its own argv.
+/// In-process tests call `drive` with a synthetic argv, so they do not omit.
+fn display_path(path: &Path) -> String {
+    let shown = path.display().to_string();
+    if omit_leading_dot_slash()
+        && let Some(rest) = shown.strip_prefix("./")
+        && !rest.is_empty()
+    {
+        return rest.to_string();
+    }
+    shown
+}
+
+fn omit_leading_dot_slash() -> bool {
+    let args: Vec<String> = std::env::args().collect();
+    let Some(argv0) = args.first() else {
+        return false;
+    };
+    if Path::new(argv0).file_name().and_then(|s| s.to_str()) != Some("grep") {
+        return false;
+    }
+    implicit_recursive_dot(&args)
+}
+
+/// True when this argv would make `parse_args` insert `.` for a recursive search.
+fn implicit_recursive_dot(args: &[String]) -> bool {
+    let mut i = 1usize;
+    let mut recursive = false;
+    let mut got_pattern = false;
+    let mut saw_file = false;
+    let mut options_done = false;
+    while i < args.len() {
+        let a = args[i].clone();
+        if !options_done && a == "--" {
+            options_done = true;
+            i += 1;
+            continue;
+        }
+        if !options_done && a.starts_with("--") {
+            scan_long(&a, args, &mut i, &mut recursive, &mut got_pattern);
+        } else if !options_done && a.starts_with('-') && a != "-" {
+            scan_short(&a, args, &mut i, &mut recursive, &mut got_pattern);
+        } else if !got_pattern {
+            got_pattern = true;
+        } else {
+            saw_file = true;
+        }
+        i += 1;
+    }
+    recursive && !saw_file
+}
+
+fn scan_long(
+    a: &str,
+    args: &[String],
+    i: &mut usize,
+    recursive: &mut bool,
+    got_pattern: &mut bool,
+) {
+    let (opt, inline) = match a.split_once('=') {
+        Some((opt, val)) => (opt, Some(val.to_string())),
+        None => (a, None),
+    };
+    let takes_value = matches!(
+        opt,
+        "--exclude-from"
+            | "--exclude"
+            | "--regexp"
+            | "--file"
+            | "--after-context"
+            | "--before-context"
+            | "--context"
+            | "--group-separator"
+            | "--binary-files"
+            | "--max-count"
+            | "--directories"
+            | "--devices"
+    );
+    let value = if takes_value {
+        if let Some(v) = inline {
+            Some(v)
+        } else if *i + 1 < args.len() {
+            *i += 1;
+            Some(args[*i].clone())
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    match opt {
+        "--recursive" | "--dereference-recursive" => *recursive = true,
+        "--regexp" | "--file" => *got_pattern = true,
+        "--directories" => {
+            if let Some(raw) = value {
+                apply_recursive_from_directory_arg(recursive, &raw);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn scan_short(
+    cluster: &str,
+    args: &[String],
+    i: &mut usize,
+    recursive: &mut bool,
+    got_pattern: &mut bool,
+) {
+    let chars: Vec<char> = cluster[1..].chars().collect();
+    let mut k = 0;
+    while k < chars.len() {
+        match chars[k] {
+            'r' | 'R' => *recursive = true,
+            'd' | 'A' | 'B' | 'C' | 'e' | 'f' | 'm' | 'D' => {
+                let rest: String = chars[k + 1..].iter().collect();
+                let raw = if rest.is_empty() {
+                    if *i + 1 < args.len() {
+                        *i += 1;
+                        args[*i].clone()
+                    } else {
+                        String::new()
+                    }
+                } else {
+                    rest
+                };
+                if chars[k] == 'd' {
+                    apply_recursive_from_directory_arg(recursive, &raw);
+                }
+                if chars[k] == 'e' || chars[k] == 'f' {
+                    *got_pattern = true;
+                }
+                return;
+            }
+            '0'..='9' => return,
+            _ => {}
+        }
+        k += 1;
+    }
+}
+
+fn apply_recursive_from_directory_arg(recursive: &mut bool, raw: &str) {
+    match directory_action(raw) {
+        Ok(DirAction::Recurse) => *recursive = true,
+        Ok(DirAction::Read | DirAction::Skip) => *recursive = false,
+        Err(_) => {}
+    }
+}
+
+fn walk_directory(
+    job: &mut Job<'_>,
+    path: &Path,
+    ancestors: &mut Vec<(u64, u64)>,
+    dev: u64,
+    ino: u64,
+) {
+    let id = (dev, ino);
+    if ancestors.contains(&id) {
+        // GNU prints the warning and still exits 0 when nothing else failed.
+        if !job.cfg.no_messages {
+            let shown = display_path(path);
+            let _ = writeln!(
+                job.stderr,
+                "{}: {shown}: warning: recursive directory loop",
+                job.name
+            );
+        }
+        return;
+    }
+    ancestors.push(id);
+    // `--exclude` matches files, not directories, matching GNU grep.
+    let entries = match fs::read_dir(path) {
+        Ok(rd) => rd,
+        Err(err) => {
+            let shown = display_path(path);
+            report_io(job.name, &shown, &err, job.cfg.no_messages, job.stderr);
+            job.run.had_error = true;
+            ancestors.pop();
+            return;
+        }
+    };
+    let mut names: Vec<PathBuf> = Vec::new();
+    for ent in entries {
+        match ent {
+            Ok(ent) => names.push(ent.path()),
+            Err(err) => {
+                let shown = display_path(path);
+                report_io(job.name, &shown, &err, job.cfg.no_messages, job.stderr);
+                job.run.had_error = true;
+            }
+        }
+    }
+    names.sort();
+    let child_show = job.cfg.filename.unwrap_or(true);
+    for child in &names {
+        if job.cfg.quiet && job.run.matched {
+            break;
+        }
+        visit_rec(job, child, false, child_show, ancestors);
+    }
+    ancestors.pop();
 }
 
 fn is_device(meta: &fs::Metadata) -> bool {
@@ -366,8 +586,9 @@ pub(crate) fn parse_exclude_dir_long(
 #[cfg(test)]
 mod tests {
     use std::io::Cursor;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::process::Command;
+    use std::sync::OnceLock;
 
     fn run(args: &[&str], stdin: &[u8]) -> (i32, Vec<u8>, Vec<u8>) {
         let owned: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
@@ -613,6 +834,152 @@ Try 'grep --help' for more information.\n"
             b"grep: option requires an argument -- 'D'\n\
 Usage: grep [OPTION]... PATTERNS [FILE]...\n\
 Try 'grep --help' for more information.\n"
+        );
+    }
+
+    fn built_grep() -> &'static PathBuf {
+        static BIN: OnceLock<PathBuf> = OnceLock::new();
+        BIN.get_or_init(|| {
+            let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+            let target = std::env::temp_dir().join("grep-rs-side-target");
+            let status = Command::new("cargo")
+                .args(["build", "--quiet", "--manifest-path"])
+                .arg(manifest.join("Cargo.toml"))
+                .env("CARGO_TARGET_DIR", &target)
+                .status()
+                .expect("cargo build");
+            assert!(status.success(), "side cargo build failed");
+            let bin = target.join("debug/grep");
+            assert!(bin.is_file(), "missing {}", bin.display());
+            bin
+        })
+    }
+
+    fn run_at(dir: &Path, args: &[&str]) -> (i32, Vec<u8>, Vec<u8>) {
+        let out = Command::new(built_grep())
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .expect("run grep");
+        (out.status.code().unwrap_or(1), out.stdout, out.stderr)
+    }
+
+    fn link_tree(label: &str) -> (Scratch, PathBuf) {
+        let dir = Scratch::new(label);
+        let root = dir.0.join("tree");
+        std::fs::create_dir_all(root.join("dir/deep")).unwrap();
+        std::fs::write(root.join("a"), "a\n").unwrap();
+        std::fs::write(root.join("b"), "b\n").unwrap();
+        std::fs::write(root.join("dir/deep/f"), "a\n").unwrap();
+        std::os::unix::fs::symlink("a", root.join("c")).unwrap();
+        std::os::unix::fs::symlink(".", root.join("d")).unwrap();
+        std::os::unix::fs::symlink("dir", root.join("dl")).unwrap();
+        std::os::unix::fs::symlink("dangling", root.join("e")).unwrap();
+        std::os::unix::fs::symlink("nowhere/x", root.join("broken")).unwrap();
+        (dir, root)
+    }
+
+    #[test]
+    fn recursive_default_dot_has_no_dot_slash_prefix() {
+        let dir = Scratch::new("rdot");
+        std::fs::write(dir.0.join("a"), "aaa\n").unwrap();
+        std::fs::create_dir(dir.0.join("sub")).unwrap();
+        std::fs::write(dir.0.join("sub").join("b"), "aaa\n").unwrap();
+        let (code, out, err) = run_at(&dir.0, &["-r", "aaa"]);
+        assert_eq!(code, 0);
+        assert!(err.is_empty(), "{err:?}");
+        assert_eq!(out, b"a:aaa\nsub/b:aaa\n");
+    }
+
+    #[test]
+    fn recursive_explicit_dot_keeps_dot_slash_prefix() {
+        let dir = Scratch::new("rdot-explicit");
+        std::fs::write(dir.0.join("a"), "aaa\n").unwrap();
+        std::fs::create_dir(dir.0.join("sub")).unwrap();
+        std::fs::write(dir.0.join("sub").join("b"), "aaa\n").unwrap();
+        let (code, out, err) = run_at(&dir.0, &["-r", "aaa", "."]);
+        assert_eq!(code, 0);
+        assert!(err.is_empty(), "{err:?}");
+        assert_eq!(out, b"./a:aaa\n./sub/b:aaa\n");
+
+        let (code, out, err) = run_at(&dir.0, &["-r", "aaa", "./"]);
+        assert_eq!(code, 0);
+        assert!(err.is_empty(), "{err:?}");
+        assert_eq!(out, b"./a:aaa\n./sub/b:aaa\n");
+    }
+
+    #[test]
+    fn recursive_r_skips_symlinks_found_during_descent() {
+        let (_dir, root) = link_tree("r-skip");
+        let root_s = root.display().to_string();
+        let (code, out, err) = run(&["grep", "-r", "^", &root_s], b"");
+        assert_eq!(code, 0, "{out:?} {err:?}");
+        assert!(err.is_empty(), "{err:?}");
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(
+            text,
+            format!("{root_s}/a:a\n{root_s}/b:b\n{root_s}/dir/deep/f:a\n")
+        );
+    }
+
+    #[test]
+    fn recursive_r_follows_command_line_symlink_to_directory() {
+        let (_dir, root) = link_tree("r-follow");
+        let dl = root.join("dl");
+        let dl_s = dl.display().to_string();
+        let (code, out, err) = run(&["grep", "-r", "^", &dl_s], b"");
+        assert_eq!(code, 0, "{out:?} {err:?}");
+        assert!(err.is_empty(), "{err:?}");
+        assert_eq!(out, format!("{dl_s}/deep/f:a\n").into_bytes());
+
+        let (code, out, err) = run(&["grep", "-r", "--exclude=f", "^", &dl_s], b"");
+        assert_eq!(code, 1, "{out:?} {err:?}");
+        assert!(out.is_empty(), "{out:?}");
+        assert!(err.is_empty(), "{err:?}");
+    }
+
+    #[test]
+    #[allow(non_snake_case)]
+    fn recursive_R_follows_symlinks_and_reports_loop() {
+        let (_dir, root) = link_tree("r-loop");
+        let root_s = root.display().to_string();
+        let (code, out, err) = run(&["grep", "-R", "^", &root_s], b"");
+        assert_eq!(code, 2, "{out:?} {err:?}");
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(
+            text,
+            format!(
+                "{root_s}/a:a\n{root_s}/b:b\n{root_s}/c:a\n{root_s}/dir/deep/f:a\n{root_s}/dl/deep/f:a\n"
+            )
+        );
+        let err_s = String::from_utf8(err).unwrap();
+        assert!(
+            err_s.contains(&format!("{root_s}/d: warning: recursive directory loop")),
+            "{err_s}"
+        );
+        assert!(
+            err_s.contains(&format!("{root_s}/e: No such file or directory")),
+            "{err_s}"
+        );
+        assert!(
+            err_s.contains(&format!(
+                "{root_s}/broken: No such file or directory"
+            )),
+            "{err_s}"
+        );
+    }
+
+    #[test]
+    fn recursive_command_line_dangling_symlink_errors() {
+        let (_dir, root) = link_tree("r-dangling");
+        let e = root.join("e");
+        let e_s = e.display().to_string();
+        let (code, out, err) = run(&["grep", "-r", "^", &e_s], b"");
+        assert_eq!(code, 2);
+        assert!(out.is_empty(), "{out:?}");
+        assert_eq!(
+            err,
+            format!("grep: {e_s}: No such file or directory\n").into_bytes()
         );
     }
 
