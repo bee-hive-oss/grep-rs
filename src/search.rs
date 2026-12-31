@@ -25,6 +25,9 @@ struct Scan<'a> {
     count: u64,
     file_matched: bool,
     line_off: u64,
+    /// Byte offset just after the last selected line, when `-m` is set.
+    /// Trailing context is printed from the buffer and is not included.
+    after_selected: Option<u64>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -55,6 +58,7 @@ pub(crate) fn search_reader<R: Read>(
             count: 0,
             file_matched: false,
             line_off: 0,
+            after_selected: None,
         };
         return finish_scan(&scan, out);
     }
@@ -85,19 +89,24 @@ fn search_by_line<R: Read>(
         count: 0,
         file_matched: false,
         line_off: 0,
+        after_selected: None,
     };
     let mut ctx = make_ctx(name, show_name, cfg);
+    let mut pulled = 0u64;
     loop {
         buf.clear();
         let n = reader.read_until(b'\n', &mut buf)?;
         if n == 0 {
             break;
         }
+        pulled += n as u64;
         let raw_len = n as u64;
         if buf.last() == Some(&b'\n') {
             buf.pop();
         }
         if on_line(&mut scan, out, &mut ctx, run, &buf, raw_len)? == Step::Done {
+            let read_total = pulled + reader.buffer().len() as u64;
+            settle_stdin(name, cfg, &scan, read_total, &mut reader);
             return finish_scan(&scan, out);
         }
     }
@@ -125,8 +134,10 @@ fn search_by_buffer<R: Read>(
         count: 0,
         file_matched: false,
         line_off: 0,
+        after_selected: None,
     };
     let mut ctx = make_ctx(name, show_name, cfg);
+    let mut read_total = 0u64;
     // After the first NUL, GNU's `zap_nuls` turns each NUL into a newline
     // before matching, so `^a$` hits the byte before the NUL and `-c .`
     // counts the pieces. `-a` never reaches this reader.
@@ -136,6 +147,7 @@ fn search_by_buffer<R: Read>(
         if n == 0 {
             break;
         }
+        read_total += n as u64;
         pending.extend_from_slice(&chunk[..n]);
         if !zapping && pending.contains(&0) {
             if cfg.binary == BinaryMode::WithoutMatch {
@@ -150,12 +162,14 @@ fn search_by_buffer<R: Read>(
             zap_nuls(&mut pending);
         }
         if emit_ready_lines(&mut pending, &mut scan, out, &mut ctx, run)? == Step::Done {
+            settle_stdin(name, cfg, &scan, read_total, &mut reader);
             return finish_scan(&scan, out);
         }
     }
     if !pending.is_empty() {
         let raw_len = pending.len() as u64;
         if on_line(&mut scan, out, &mut ctx, run, &pending, raw_len)? == Step::Done {
+            settle_stdin(name, cfg, &scan, read_total, &mut reader);
             return finish_scan(&scan, out);
         }
     }
@@ -226,6 +240,7 @@ fn on_line(
             run.matched = true;
             if limit.is_some() {
                 scan.count += 1;
+                scan.after_selected = Some(scan.line_off);
             }
         }
         ctx.observe(out.stdout, buf, lineno, start, show_selected, scan.compiled)?;
@@ -240,6 +255,9 @@ fn on_line(
     run.matched = true;
     scan.file_matched = true;
     scan.count += 1;
+    if limit.is_some() {
+        scan.after_selected = Some(scan.line_off);
+    }
     if scan.cfg.quiet {
         return Ok(Step::Done);
     }
@@ -343,6 +361,81 @@ fn finish_scan(scan: &Scan<'_>, out: &mut SearchOut<'_>) -> io::Result<()> {
         )?;
     }
     Ok(())
+}
+
+/// Put stdin back where GNU leaves it after `-m` stops early.
+///
+/// Only stdin is rewound: the next process in `{ grep; cat; } < file` shares
+/// that file offset. A named file has no later reader. A pipe cannot seek, so
+/// the failed seek is ignored and the bytes already read stay consumed.
+/// Trailing context is printed, then the offset returns to the end of the last
+/// selected line. `-q` keeps the read-ahead. `-l` and `-L` with `-m` read on
+/// to EOF. In-process tests do not run as `grep`, so they do not touch fd 0.
+fn settle_stdin<R: Read>(
+    name: &str,
+    cfg: &Cfg,
+    scan: &Scan<'_>,
+    read_total: u64,
+    reader: &mut R,
+) {
+    if name != "(standard input)" {
+        return;
+    }
+    let Some(limit) = cfg.max_count else {
+        return;
+    };
+    if cfg.quiet {
+        return;
+    }
+    if cfg.files_with_matches || cfg.files_without_match {
+        drain_reader(reader);
+        return;
+    }
+    if scan.count < limit {
+        return;
+    }
+    let Some(end) = scan.after_selected else {
+        return;
+    };
+    if read_total > end {
+        rewind_stdin(read_total - end);
+    }
+}
+
+fn drain_reader<R: Read>(reader: &mut R) {
+    let mut buf = [0u8; 8 * 1024];
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+            Err(_) => break,
+        }
+    }
+}
+
+fn rewind_stdin(overread: u64) {
+    let Ok(back) = i64::try_from(overread) else {
+        return;
+    };
+    let Some(argv0) = std::env::args().next() else {
+        return;
+    };
+    if std::path::Path::new(&argv0)
+        .file_name()
+        .and_then(|s| s.to_str())
+        != Some("grep")
+    {
+        return;
+    }
+    use std::io::{Seek, SeekFrom};
+    use std::os::fd::AsFd;
+    let stdin = io::stdin();
+    let Ok(owned) = stdin.as_fd().try_clone_to_owned() else {
+        return;
+    };
+    let mut file = std::fs::File::from(owned);
+    let _ = file.seek(SeekFrom::Current(-back));
 }
 
 /// `-I` saw a NUL. Lines already printed stay. This file adds no match.
@@ -846,6 +939,9 @@ pub(crate) fn parse_null_data_long(
 #[cfg(test)]
 mod tests {
     use std::io::Cursor;
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+    use std::sync::OnceLock;
 
     fn run(args: &[&str], stdin: &[u8]) -> (i32, Vec<u8>, Vec<u8>) {
         let owned: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
@@ -1004,5 +1100,92 @@ Try 'grep --help' for more information.\n"
             assert!(out.is_empty(), "{arg} {out:?}");
             assert_eq!(err, unrecognized(shown), "{arg}");
         }
+    }
+
+    fn built_grep() -> &'static PathBuf {
+        static BIN: OnceLock<PathBuf> = OnceLock::new();
+        BIN.get_or_init(|| {
+            let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+            let target = std::env::temp_dir().join("grep-rs-side-target");
+            let status = Command::new("cargo")
+                .args(["build", "--quiet", "--manifest-path"])
+                .arg(manifest.join("Cargo.toml"))
+                .env("CARGO_TARGET_DIR", &target)
+                .status()
+                .expect("cargo build");
+            assert!(status.success(), "side cargo build failed");
+            let bin = target.join("debug/grep");
+            assert!(bin.is_file(), "missing {}", bin.display());
+            bin
+        })
+    }
+
+    fn scratch(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "grep-rs-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn run_sh(dir: &Path, script: &str) -> (i32, Vec<u8>, Vec<u8>) {
+        let out = Command::new("sh")
+            .arg("-c")
+            .arg(script)
+            .current_dir(dir)
+            .env("GREP", built_grep())
+            .output()
+            .expect("run shell");
+        (out.status.code().unwrap_or(1), out.stdout, out.stderr)
+    }
+
+    #[test]
+    fn max_count_leaves_rest_of_seekable_stdin() {
+        let dir = scratch("seek");
+        std::fs::write(dir.join("m"), b"a\nb\nc\n").unwrap();
+        let (code, out, err) = run_sh(&dir, r#"{ "$GREP" -m1 a; cat; } < m"#);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(code, 0);
+        assert!(err.is_empty(), "{err:?}");
+        assert_eq!(out, b"a\nb\nc\n");
+    }
+
+    #[test]
+    fn max_count_leaves_rest_when_output_is_discarded() {
+        let dir = scratch("discard");
+        std::fs::write(dir.join("m"), b"a\nb\nc\n").unwrap();
+        let (code, out, err) = run_sh(&dir, r#"{ "$GREP" -m1 a >/dev/null; cat; } < m"#);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(code, 0);
+        assert!(err.is_empty(), "{err:?}");
+        assert_eq!(out, b"b\nc\n");
+    }
+
+    #[test]
+    fn max_count_with_after_context_consumes_trailing_context() {
+        // GNU prints the `-A` line, then seeks back to the end of the selected
+        // line. The next reader sees that context line again.
+        let dir = scratch("after");
+        std::fs::write(dir.join("m"), b"a\nb\nc\nd\n").unwrap();
+        let (code, out, err) = run_sh(&dir, r#"{ "$GREP" -m1 -A1 a; cat; } < m"#);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(code, 0);
+        assert!(err.is_empty(), "{err:?}");
+        assert_eq!(out, b"a\nb\nb\nc\nd\n");
+    }
+
+    #[test]
+    fn max_count_on_pipe_keeps_current_behavior() {
+        let dir = scratch("pipe");
+        let (code, out, err) = run_sh(&dir, r#"printf 'a\nb\nc\n' | { "$GREP" -m1 a; cat; }"#);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(code, 0);
+        assert!(err.is_empty(), "{err:?}");
+        assert_eq!(out, b"a\n");
     }
 }
