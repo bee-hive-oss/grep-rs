@@ -22,7 +22,7 @@ pub(crate) fn report_io(
         io::ErrorKind::NotFound => "No such file or directory",
         io::ErrorKind::IsADirectory => "Is a directory",
         io::ErrorKind::PermissionDenied => "Permission denied",
-        _ => return report_io_owned(name, path, &err.to_string(), stderr),
+        _ => return report_io_owned(name, path, &os_message(err), stderr),
     };
     let _ = writeln!(stderr, "{name}: {path}: {msg}");
 }
@@ -454,6 +454,15 @@ fn walk_directory(
 fn is_device(meta: &fs::Metadata) -> bool {
     let kind = meta.file_type();
     kind.is_fifo() || kind.is_char_device() || kind.is_block_device() || kind.is_socket()
+}
+
+/// The system's text for an error, without Rust's ` (os error N)`.
+pub(crate) fn os_message(err: &io::Error) -> String {
+    let text = err.to_string();
+    match text.rsplit_once(" (os error ") {
+        Some((message, _)) => message.to_string(),
+        None => text,
+    }
 }
 
 fn attached_after(arg: &str, flag: char) -> &str {
@@ -1092,6 +1101,32 @@ Try 'grep --help' for more information.\n"
         cmd.stdout(file);
         let out = cmd.output().expect("spawn grep");
         (out.status.code().unwrap_or(1), out.stderr)
+    }
+
+    #[test]
+    fn failed_write_is_one_error() {
+        let dir = Scratch::new("full");
+        std::fs::write(dir.0.join("f"), "a\n").unwrap();
+        for option in ["-n", "-c", "-lZ", "--help"] {
+            let full = std::fs::OpenOptions::new().write(true).open("/dev/full").unwrap();
+            let out = Command::new(built_grep())
+                .current_dir(&dir.0)
+                .args([option, "a", "f", "f"])
+                .stdout(full)
+                .output()
+                .unwrap();
+            assert_eq!(out.status.code(), Some(2), "{option}");
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(err, "grep: write error: No space left on device\n", "{option}");
+        }
+    }
+
+    #[test]
+    fn invert_without_any_pattern_selects_every_line() {
+        let (_dir, _d, f) = dir_with_file("none");
+        let (code, out, _) = run(&["grep", "-v", "-f", "/dev/null", &f], b"");
+        assert_eq!((code, out), (0, std::fs::read(&f).unwrap()));
+        assert_eq!(run(&["grep", "-f", "/dev/null", "/missing"], b"").0, 1);
     }
 
     #[test]

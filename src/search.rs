@@ -148,8 +148,11 @@ fn search_by_buffer<R: Read>(
             break;
         }
         read_total += n as u64;
+        // What is still pending holds no newline and no NUL. Looking at it
+        // again for every read would take minutes on one huge line.
+        let old = pending.len();
         pending.extend_from_slice(&chunk[..n]);
-        if !zapping && pending.contains(&0) {
+        if !zapping && pending[old..].contains(&0) {
             if cfg.binary == BinaryMode::WithoutMatch {
                 return finish_without_match(cfg, name, show_name, out, run, matched_before);
             }
@@ -159,9 +162,9 @@ fn search_by_buffer<R: Read>(
             }
         }
         if zapping {
-            zap_nuls(&mut pending);
+            zap_nuls(&mut pending[old..]);
         }
-        if emit_ready_lines(&mut pending, &mut scan, out, &mut ctx, run)? == Step::Done {
+        if emit_ready_lines(&mut pending, old, &mut scan, out, &mut ctx, run)? == Step::Done {
             settle_stdin(name, cfg, &scan, read_total, &mut reader);
             return finish_scan(&scan, out);
         }
@@ -313,19 +316,23 @@ fn on_line(
     Ok(Step::Continue)
 }
 
+/// Handles every complete line. The first `old` bytes hold no newline.
 fn emit_ready_lines(
     pending: &mut Vec<u8>,
+    old: usize,
     scan: &mut Scan<'_>,
     out: &mut SearchOut<'_>,
     ctx: &mut Option<CtxOut<'_>>,
     run: &mut Run,
 ) -> io::Result<Step> {
     let mut start = 0;
-    while let Some(rel) = pending[start..].iter().position(|&b| b == b'\n') {
-        let nl = start + rel;
+    let mut from = old;
+    while let Some(rel) = pending[from..].iter().position(|&b| b == b'\n') {
+        let nl = from + rel;
         let raw_len = (nl - start + 1) as u64;
         let step = on_line(scan, out, ctx, run, &pending[start..nl], raw_len)?;
         start = nl + 1;
+        from = start;
         if step == Step::Done {
             return Ok(Step::Done);
         }
@@ -473,17 +480,21 @@ fn scan_suppressed<R: Read>(
     name: &str,
 ) -> io::Result<()> {
     let mut chunk = vec![0u8; GOOD_READ];
+    // As in `search_by_buffer`, only the bytes of the last read are new.
+    let mut old = 0;
     loop {
-        zap_nuls(pending);
+        zap_nuls(&mut pending[old..]);
         let mut i = 0;
-        while let Some(rel) = pending[i..].iter().position(|&b| b == b'\n') {
-            let nl = i + rel;
+        let mut from = old;
+        while let Some(rel) = pending[from..].iter().position(|&b| b == b'\n') {
+            let nl = from + rel;
             if line_selected(&pending[i..nl], cfg, compiled) {
                 binary_message(out, name);
                 run.matched = true;
                 return Ok(());
             }
             i = nl + 1;
+            from = i;
         }
         if i > 0 {
             pending.drain(..i);
@@ -496,6 +507,7 @@ fn scan_suppressed<R: Read>(
             }
             return Ok(());
         }
+        old = pending.len();
         pending.extend_from_slice(&chunk[..n]);
     }
 }
@@ -1069,6 +1081,34 @@ Try 'grep --help' for more information.\n"
 Usage: grep [OPTION]... PATTERNS [FILE]...\n\
 Try 'grep --help' for more information.\n"
         );
+    }
+
+    /// Hands out one byte per read, like a slow pipe.
+    struct Drip<'a>(&'a [u8]);
+
+    impl std::io::Read for Drip<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let n = self.0.len().min(1);
+            buf[..n].copy_from_slice(&self.0[..n]);
+            self.0 = &self.0[n..];
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn lines_and_nuls_spread_over_many_reads() {
+        let drip = |args: &[&str], stdin: &[u8]| {
+            let args: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let code = crate::cli::drive(&args, &mut Drip(stdin), &mut out, &mut err);
+            (code, out, !err.is_empty())
+        };
+        let hit = |code, out: &[u8], message| (code, out.to_vec(), message);
+        assert_eq!(drip(&["grep", "-n", "b"], b"ab\ncd\n\nxb"), hit(0, b"1:ab\n4:xb\n", false));
+        assert_eq!(drip(&["grep", "b"], b"ab\nc\0b\n"), hit(0, b"ab\n", true));
+        assert_eq!(drip(&["grep", "-c", "b"], b"ab\nb\0b\0\n"), hit(0, b"3\n", false));
+        assert_eq!(drip(&["grep", "^b$"], b"a\0xx\0b\0"), hit(0, b"", true));
+        assert_eq!(drip(&["grep", "axx"], b"a\0xx\n"), hit(1, b"", false));
     }
 
     #[test]

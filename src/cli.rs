@@ -1,8 +1,9 @@
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::path::Path;
+use std::process;
 
-use crate::files::{Job, report_io, visit};
+use crate::files::{Job, os_message, report_io, visit};
 use crate::regex;
 
 fn program_name(args: &[String]) -> String {
@@ -150,10 +151,16 @@ pub(crate) fn dispatch(args: &[String]) -> i32 {
     let stdin = io::stdin();
     let mut input = stdin.lock();
     let stdout = io::stdout();
-    let mut output = stdout.lock();
+    let mut output = Stdout {
+        inner: stdout.lock(),
+        prog: program_name(args),
+    };
     let stderr = io::stderr();
     let mut err = stderr.lock();
-    drive(args, &mut input, &mut output, &mut err)
+    let code = drive(args, &mut input, &mut output, &mut err);
+    // `--help` and `-lZ` leave an unfinished line behind, and its write can fail too.
+    let _ = output.flush();
+    code
 }
 
 pub(crate) fn drive(
@@ -227,6 +234,44 @@ pub(crate) fn drive(
     }
 }
 
+/// Standard output. As in GNU, the first failed write ends the program.
+struct Stdout<'a> {
+    inner: io::StdoutLock<'a>,
+    prog: String,
+}
+
+impl Stdout<'_> {
+    fn check<T>(&self, result: io::Result<T>) -> io::Result<T> {
+        if let Err(err) = &result {
+            // GNU dies of SIGPIPE, which a shell reports as 128 + 13. Rust ignores that signal.
+            if err.kind() == io::ErrorKind::BrokenPipe {
+                process::exit(141);
+            }
+            eprintln!("{}: write error: {}", self.prog, os_message(err));
+            process::exit(2);
+        }
+        result
+    }
+}
+
+impl Write for Stdout<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let result = self.inner.write(buf);
+        self.check(result)
+    }
+
+    /// Not the default, which would need two system calls for each line.
+    fn write_all(&mut self, buf: &[u8]) -> io::Result<()> {
+        let result = self.inner.write_all(buf);
+        self.check(result)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        let result = self.inner.flush();
+        self.check(result)
+    }
+}
+
 fn skip_operands(cfg: &Cfg) -> bool {
     if cfg.files_without_match {
         return false;
@@ -235,7 +280,8 @@ fn skip_operands(cfg: &Cfg) -> bool {
         return true;
     }
     if cfg.patterns.is_empty() {
-        return true;
+        // Without any pattern `-v` selects every line.
+        return !cfg.invert;
     }
     cfg.invert
         && !cfg.whole_line
