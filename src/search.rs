@@ -606,11 +606,12 @@ pub(crate) fn match_spans(
         }
         return Vec::new();
     }
+    let mut hits = Hits::new(line, cfg, compiled);
     if cfg.whole_word {
         let mut from = 0;
         let mut out = Vec::new();
         while from <= line.len() {
-            let Some((start, end)) = next_word(line, from, cfg, compiled) else {
+            let Some((start, end)) = hits.next_word(from) else {
                 break;
             };
             if end > start {
@@ -625,7 +626,7 @@ pub(crate) fn match_spans(
     let mut from = 0;
     let mut out = Vec::new();
     while from <= line.len() {
-        let Some((start, end)) = next_span(line, from, cfg, compiled) else {
+        let Some((start, end)) = hits.next_span(from) else {
             break;
         };
         if start < from {
@@ -642,27 +643,84 @@ pub(crate) fn match_spans(
     out
 }
 
-fn next_span(
-    line: &[u8],
-    from: usize,
-    cfg: &Cfg,
-    compiled: &[regex::Regex],
-) -> Option<(usize, usize)> {
-    let mut best: Option<(usize, usize)> = None;
-    if cfg.fixed {
-        for pat in &cfg.patterns {
-            if let Some(span) = literal_from(line, &pat.text, cfg.ignore_case, from) {
-                best = prefer_span(best, span);
-            }
+/// The next match of each pattern, for a search that only moves forward.
+/// A pattern is searched for again once the search has passed its match, not
+/// after every match of the others: that would read a long line over and over.
+struct Hits<'a> {
+    line: &'a [u8],
+    cfg: &'a Cfg,
+    compiled: &'a [regex::Regex],
+    next: Vec<Option<(usize, usize)>>,
+}
+
+impl<'a> Hits<'a> {
+    fn new(line: &'a [u8], cfg: &'a Cfg, compiled: &'a [regex::Regex]) -> Self {
+        let patterns = if cfg.fixed {
+            cfg.patterns.len()
+        } else {
+            compiled.len()
+        };
+        let mut hits = Hits {
+            line,
+            cfg,
+            compiled,
+            next: Vec::new(),
+        };
+        hits.next = (0..patterns).map(|idx| hits.find(idx, 0)).collect();
+        hits
+    }
+
+    fn find(&self, idx: usize, from: usize) -> Option<(usize, usize)> {
+        let ignore_case = self.cfg.ignore_case;
+        if self.cfg.fixed {
+            literal_from(self.line, &self.cfg.patterns[idx].text, ignore_case, from)
+        } else {
+            regex::leftmost_longest_from(&self.compiled[idx], self.line, ignore_case, from)
         }
-    } else {
-        for re in compiled {
-            if let Some(span) = regex::leftmost_longest_from(re, line, cfg.ignore_case, from) {
-                best = prefer_span(best, span);
+    }
+
+    fn move_to(&mut self, from: usize) {
+        for idx in 0..self.next.len() {
+            if self.next[idx].is_some_and(|(start, _)| start < from) {
+                self.next[idx] = self.find(idx, from);
             }
         }
     }
-    best
+
+    fn next_span(&mut self, from: usize) -> Option<(usize, usize)> {
+        self.move_to(from);
+        self.next.iter().flatten().copied().fold(None, prefer_span)
+    }
+
+    /// Next `-w` match at or after `from`, including an empty one.
+    /// Across patterns, the leftmost start wins and then the longest end.
+    fn next_word(&mut self, from: usize) -> Option<(usize, usize)> {
+        let mut pos = from;
+        while pos <= self.line.len() {
+            self.move_to(pos);
+            let start = self.next.iter().flatten().map(|&(start, _)| start).min()?;
+            let mut best = None;
+            for idx in 0..self.next.len() {
+                let Some((_, end)) = self.next[idx].filter(|hit| hit.0 == start) else {
+                    continue;
+                };
+                let word = if self.cfg.fixed {
+                    word_bounded(self.line, start, end).then_some((start, end))
+                } else {
+                    let re = &self.compiled[idx];
+                    tighten_word(self.line, re, self.cfg.ignore_case, start, end)
+                };
+                if let Some(span) = word {
+                    best = prefer_span(best, span);
+                }
+            }
+            if best.is_some() {
+                return best;
+            }
+            pos = step(self.line, start, self.cfg.utf8);
+        }
+        None
+    }
 }
 
 fn prefer_span(best: Option<(usize, usize)>, span: (usize, usize)) -> Option<(usize, usize)> {
@@ -707,7 +765,7 @@ fn line_selected(line: &[u8], cfg: &Cfg, compiled: &[regex::Regex]) -> bool {
     let hit = if cfg.whole_line {
         covers_line(line, cfg, compiled)
     } else if cfg.whole_word {
-        next_word(line, 0, cfg, compiled).is_some()
+        Hits::new(line, cfg, compiled).next_word(0).is_some()
     } else if cfg.fixed {
         cfg.patterns
             .iter()
@@ -787,117 +845,6 @@ fn tighten_word(
         }
         end = new_end;
     }
-}
-
-fn literal_at(hay: &[u8], pat: &[u8], ignore_case: bool, start: usize) -> Option<(usize, usize)> {
-    if start > hay.len() {
-        return None;
-    }
-    if pat.is_empty() {
-        return Some((start, start));
-    }
-    let end = start + pat.len();
-    if end > hay.len() {
-        return None;
-    }
-    if literal_eq(&hay[start..end], pat, ignore_case) {
-        Some((start, end))
-    } else {
-        None
-    }
-}
-
-/// Next `-w` match at or after `from`, including an empty one.
-/// Across patterns, the leftmost start wins and then the longest end.
-fn next_word(
-    line: &[u8],
-    from: usize,
-    cfg: &Cfg,
-    compiled: &[regex::Regex],
-) -> Option<(usize, usize)> {
-    if cfg.fixed {
-        next_fixed_word(line, from, cfg)
-    } else {
-        next_regex_word(line, from, cfg, compiled)
-    }
-}
-
-fn next_fixed_word(line: &[u8], from: usize, cfg: &Cfg) -> Option<(usize, usize)> {
-    let mut pos = from;
-    while pos <= line.len() {
-        let mut best: Option<(usize, usize)> = None;
-        let mut matched_here = false;
-        for pat in &cfg.patterns {
-            let Some((start, end)) = literal_at(line, &pat.text, cfg.ignore_case, pos)
-            else {
-                continue;
-            };
-            matched_here = true;
-            if word_bounded(line, start, end) {
-                best = prefer_span(best, (start, end));
-            }
-        }
-        if best.is_some() {
-            return best;
-        }
-        if matched_here {
-            pos += 1;
-            continue;
-        }
-        let mut later: Option<usize> = None;
-        for pat in &cfg.patterns {
-            if let Some((start, _)) = literal_from(line, &pat.text, cfg.ignore_case, pos)
-                && (later.is_none() || start < later.unwrap())
-            {
-                later = Some(start);
-            }
-        }
-        match later {
-            Some(start) if start > pos => pos = start,
-            _ => break,
-        }
-    }
-    None
-}
-
-fn next_regex_word(
-    line: &[u8],
-    from: usize,
-    cfg: &Cfg,
-    compiled: &[regex::Regex],
-) -> Option<(usize, usize)> {
-    let ignore_case = cfg.ignore_case;
-    let mut pos = from;
-    while pos <= line.len() {
-        let mut best: Option<(usize, usize)> = None;
-        let mut matched_here = false;
-        let mut later: Option<usize> = None;
-        for re in compiled {
-            let Some((start, end)) = regex::leftmost_longest_from(re, line, ignore_case, pos)
-            else {
-                continue;
-            };
-            if start == pos {
-                matched_here = true;
-                if let Some(span) = tighten_word(line, re, ignore_case, start, end) {
-                    best = prefer_span(best, span);
-                }
-            } else if later.is_none() || start < later.unwrap() {
-                later = Some(start);
-            }
-        }
-        if best.is_some() {
-            return best;
-        }
-        if matched_here {
-            pos = step(line, pos, cfg.utf8);
-        } else if let Some(start) = later {
-            pos = start;
-        } else {
-            break;
-        }
-    }
-    None
 }
 
 fn literal_contains(hay: &[u8], pat: &[u8], ignore_case: bool) -> bool {
@@ -1228,6 +1175,24 @@ Try 'grep --help' for more information.\n"
         assert_eq!(code, 0);
         assert_eq!(out, b"a\na\n");
         assert!(err.is_empty());
+    }
+
+    #[test]
+    fn a_rare_pattern_does_not_slow_down_the_others() {
+        let line = b"ab ".repeat(30_000);
+        for option in ["-oE", "-oF", "-owE", "-owF"] {
+            let begin = std::time::Instant::now();
+            let (code, out, _) = run(&["grep", option, "-ez", "-eab"], &line);
+            assert_eq!((code, out.len()), (0, 90_000), "{option}");
+            assert!(begin.elapsed().as_secs() < 10, "{option}");
+        }
+        // Several patterns: the leftmost match first, then the longest one.
+        let args = ["grep", "-on", "-ebc", "-ea", "-eabc", "-ec"];
+        let (_, out, _) = run(&args, b"abcabxbcc\n");
+        assert_eq!(out, b"1:abc\n1:a\n1:bc\n1:c\n");
+        let args = ["grep", "-ow", "-eab", "-eabc", "-eb", "-e "];
+        let (_, out, _) = run(&args, b"abc ab b\n");
+        assert_eq!(out, b"abc\nab\nb\n");
     }
 
     const RECORDS: &[u8] = b"a\0b\nc\0d";
