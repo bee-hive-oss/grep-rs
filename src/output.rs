@@ -225,8 +225,10 @@ pub(crate) struct CtxOut<'a> {
     pub(crate) cfg: &'a Cfg,
     pub(crate) ring: VecDeque<Held>,
     pub(crate) pending_after: u64,
-    pub(crate) emitted: bool,
-    pub(crate) last_lineno: u64,
+    /// See `Run::group_open`.
+    pub(crate) group_open: bool,
+    /// The last line printed from this file.
+    pub(crate) last_lineno: Option<u64>,
 }
 
 impl CtxOut<'_> {
@@ -241,13 +243,15 @@ impl CtxOut<'_> {
     ) -> io::Result<()> {
         if selected {
             let first = self.ring.front().map(|held| held.lineno).unwrap_or(lineno);
-            if self.emitted && first > self.last_lineno.saturating_add(1) {
+            let follows = self.last_lineno.is_some_and(|last| first <= last + 1);
+            if self.group_open && !follows {
                 self.separator(stdout)?;
             }
             while let Some(held) = self.ring.pop_front() {
                 self.emit(stdout, &held.buf, held.lineno, held.start, false, compiled)?;
             }
             self.emit(stdout, buf, lineno, start, true, compiled)?;
+            self.group_open = true;
             self.pending_after = self.cfg.after;
             return Ok(());
         }
@@ -287,8 +291,7 @@ impl CtxOut<'_> {
         compiled: &[regex::Regex],
     ) -> io::Result<()> {
         sync_tab(self.cfg);
-        self.emitted = true;
-        self.last_lineno = lineno;
+        self.last_lineno = Some(lineno);
         if self.cfg.only_matching {
             // With `-v` the context lines are the ones that hold matches.
             if selected != self.cfg.invert {
@@ -445,6 +448,40 @@ mod tests {
     impl Drop for Scratch {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    #[test]
+    fn groups_of_two_files_are_set_apart() {
+        let dir = Scratch::new("groups");
+        let f = dir.write("f", b"a\nb\n");
+        let g = dir.write("g", b"a\n");
+        let bin = dir.write("bin", b"a\0\n");
+        let both = |sep: &str| format!("{f}:a\n{f}-b\n{sep}{g}:a\n").into_bytes();
+        assert_eq!(run(&["grep", "-A1", "a", &f, &g], b"").1, both("--\n"));
+        assert_eq!(run(&["grep", "-C1", "--group-separator=", "a", &f, &g], b"").1, both("\n"));
+        let args = ["grep", "-A1", "--no-group-separator", "a", &f, &g];
+        assert_eq!(run(&args, b"").1, both(""));
+        // A match in a binary file counts, although it is only a message.
+        let (_, out, _) = run(&["grep", "-hA0", "a", &bin, &g], b"");
+        assert_eq!(out, b"--\na\n");
+        let (_, out, _) = run(&["grep", "-hA1", "a", "/dev/null", &g], b"");
+        assert_eq!(out, b"a\n");
+    }
+
+    #[test]
+    fn unreadable_input_still_counts_as_a_file() {
+        let dir = Scratch::new("unread");
+        let f = dir.write("d/f", b"a\n");
+        let d = dir.path.join("d").display().to_string();
+        let message = format!("grep: {d}: Is a directory\n").into_bytes();
+        for (options, out) in [
+            ("-c", format!("{d}:0\n{f}:1\n")),
+            ("-L", format!("{d}\n")),
+            ("-l", format!("{f}\n")),
+        ] {
+            let got = run(&["grep", options, "a", &d, &f], b"");
+            assert_eq!(got, (2, out.into_bytes(), message.clone()), "{options}");
         }
     }
 

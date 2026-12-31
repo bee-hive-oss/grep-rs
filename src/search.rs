@@ -51,24 +51,40 @@ pub(crate) fn search_reader<R: Read>(
     // NUL in a later buffer can still see lines already printed.
     // `-m0` selects nothing and does not read the file. `-L` still prints the name.
     if cfg.max_count == Some(0) {
-        let scan = Scan {
-            name,
-            show_name,
-            cfg,
-            compiled,
-            lineno: 0,
-            count: 0,
-            file_matched: false,
-            line_off: 0,
-            after_selected: None,
-        };
-        return finish_scan(&scan, out);
+        return finish_unread(name, show_name, cfg, out);
     }
     if cfg.binary == BinaryMode::Text {
         search_by_line(name, show_name, reader, cfg, compiled, out, run)
     } else {
         search_by_buffer(name, show_name, reader, cfg, compiled, out, run)
     }
+}
+
+/// Ends a file of which nothing was read: `-c` counts 0 and `-L` lists it.
+pub(crate) fn finish_unread(
+    name: &OsStr,
+    show_name: bool,
+    cfg: &Cfg,
+    out: &mut SearchOut<'_>,
+) -> io::Result<()> {
+    let scan = Scan {
+        name,
+        show_name,
+        cfg,
+        compiled: &[],
+        lineno: 0,
+        count: 0,
+        file_matched: false,
+        line_off: 0,
+        after_selected: None,
+    };
+    finish_scan(&scan, out)
+}
+
+/// A read error ends the file, but `-c` and `-L` still report what was seen.
+fn finish_failed(scan: &Scan<'_>, out: &mut SearchOut<'_>, err: io::Error) -> io::Result<()> {
+    finish_scan(scan, out)?;
+    Err(err)
 }
 
 fn search_by_line<R: Read>(
@@ -93,11 +109,14 @@ fn search_by_line<R: Read>(
         line_off: 0,
         after_selected: None,
     };
-    let mut ctx = make_ctx(name, show_name, cfg);
+    let mut ctx = make_ctx(name, show_name, cfg, run.group_open);
     let mut pulled = 0u64;
     loop {
         buf.clear();
-        let n = reader.read_until(b'\n', &mut buf)?;
+        let n = match reader.read_until(b'\n', &mut buf) {
+            Ok(n) => n,
+            Err(err) => return finish_failed(&scan, out, err),
+        };
         if n == 0 {
             break;
         }
@@ -138,14 +157,17 @@ fn search_by_buffer<R: Read>(
         line_off: 0,
         after_selected: None,
     };
-    let mut ctx = make_ctx(name, show_name, cfg);
+    let mut ctx = make_ctx(name, show_name, cfg, run.group_open);
     let mut read_total = 0u64;
     // After the first NUL, GNU's `zap_nuls` turns each NUL into a newline
     // before matching, so `^a$` hits the byte before the NUL and `-c .`
     // counts the pieces. `-a` never reaches this reader.
     let mut zapping = false;
     loop {
-        let n = reader.read(&mut chunk)?;
+        let n = match reader.read(&mut chunk) {
+            Ok(n) => n,
+            Err(err) => return finish_failed(&scan, out, err),
+        };
         if n == 0 {
             break;
         }
@@ -160,7 +182,7 @@ fn search_by_buffer<R: Read>(
             }
             zapping = true;
             if !reports_without_lines(cfg) {
-                return scan_suppressed(&mut reader, &mut pending, cfg, compiled, out, run, name);
+                return scan_suppressed(&mut reader, &mut pending, read_total, &mut scan, out, run);
             }
         }
         if zapping {
@@ -181,7 +203,12 @@ fn search_by_buffer<R: Read>(
     finish_scan(&scan, out)
 }
 
-fn make_ctx<'a>(name: &'a OsStr, show_name: bool, cfg: &'a Cfg) -> Option<CtxOut<'a>> {
+fn make_ctx<'a>(
+    name: &'a OsStr,
+    show_name: bool,
+    cfg: &'a Cfg,
+    group_open: bool,
+) -> Option<CtxOut<'a>> {
     if !(cfg.context
         && !cfg.count
         && !cfg.quiet
@@ -196,8 +223,8 @@ fn make_ctx<'a>(name: &'a OsStr, show_name: bool, cfg: &'a Cfg) -> Option<CtxOut
         cfg,
         ring: VecDeque::new(),
         pending_after: 0,
-        emitted: false,
-        last_lineno: 0,
+        group_open,
+        last_lineno: None,
     })
 }
 
@@ -245,6 +272,7 @@ fn on_line(
         let show_selected = selected && budget_left;
         if show_selected {
             run.matched = true;
+            run.group_open = true;
             if limit.is_some() {
                 scan.count += 1;
                 scan.after_selected = Some(scan.line_off);
@@ -476,17 +504,17 @@ fn finish_without_match(
 }
 
 /// A selected line in this buffer or after it prints the binary message once.
-/// Nothing from the buffer is written to stdout.
+/// Nothing from the buffer is written to stdout. `read_total` counts the bytes so far.
 fn scan_suppressed<R: Read>(
     reader: &mut R,
     pending: &mut Vec<u8>,
-    cfg: &Cfg,
-    compiled: &[regex::Regex],
+    mut read_total: u64,
+    scan: &mut Scan<'_>,
     out: &mut SearchOut<'_>,
     run: &mut Run,
-    name: &OsStr,
 ) -> io::Result<()> {
     let mut chunk = vec![0u8; GOOD_READ];
+    let mut reported = false;
     // As in `search_by_buffer`, only the bytes of the last read are new.
     let mut old = 0;
     loop {
@@ -495,10 +523,24 @@ fn scan_suppressed<R: Read>(
         let mut from = old;
         while let Some(rel) = pending[from..].iter().position(|&b| b == b'\n') {
             let nl = from + rel;
-            if line_selected(&pending[i..nl], cfg, compiled) {
-                binary_message(out, name);
+            scan.line_off += (nl - i + 1) as u64;
+            if line_selected(&pending[i..nl], scan.cfg, scan.compiled) {
+                if !reported {
+                    binary_message(out, scan.name);
+                }
+                reported = true;
                 run.matched = true;
-                return Ok(());
+                run.group_open = true;
+                // Only `-m` needs to go on: it stops after a line that counts.
+                let Some(limit) = scan.cfg.max_count else {
+                    return Ok(());
+                };
+                scan.count += 1;
+                scan.after_selected = Some(scan.line_off);
+                if scan.count >= limit {
+                    settle_stdin(scan.name, scan.cfg, scan, read_total, reader);
+                    return Ok(());
+                }
             }
             i = nl + 1;
             from = i;
@@ -508,12 +550,17 @@ fn scan_suppressed<R: Read>(
         }
         let n = reader.read(&mut chunk)?;
         if n == 0 {
-            if !pending.is_empty() && line_selected(pending, cfg, compiled) {
-                binary_message(out, name);
+            if !pending.is_empty()
+                && line_selected(pending, scan.cfg, scan.compiled)
+                && !reported
+            {
+                binary_message(out, scan.name);
                 run.matched = true;
+                run.group_open = true;
             }
             return Ok(());
         }
+        read_total += n as u64;
         old = pending.len();
         pending.extend_from_slice(&chunk[..n]);
     }
@@ -1210,6 +1257,19 @@ Try 'grep --help' for more information.\n"
         assert_eq!(code, 0);
         assert!(err.is_empty(), "{err:?}");
         assert_eq!(out, b"a\nb\nc\n");
+    }
+
+    #[test]
+    fn max_count_counts_lines_of_a_binary_stdin() {
+        let dir = scratch("binary");
+        std::fs::write(dir.join("m"), b"\0a\nb\na\nc\n").unwrap();
+        for (limit, rest) in [("1", &b"b\na\nc\n"[..]), ("2", b"c\n"), ("3", b"")] {
+            let script = format!(r#"{{ "$GREP" -m{limit} a >/dev/null; cat; }} < m"#);
+            let (code, out, err) = run_sh(&dir, &script);
+            assert_eq!((code, &out[..]), (0, rest), "-m{limit}");
+            assert_eq!(err, b"grep: (standard input): binary file matches\n");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

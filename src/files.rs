@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use crate::cli::{Cfg, DirAction, Run};
 use crate::exclude::file_excluded;
 use crate::regex;
-use crate::search::{SearchOut, search_reader};
+use crate::search::{SearchOut, finish_unread, search_reader};
 
 pub(crate) fn report_io(
     name: &str,
@@ -190,6 +190,12 @@ fn visit_rec(
                     report_io_owned(job.name, shown, "Is a directory", job.stderr);
                 }
                 job.run.had_error = true;
+                let mut out = SearchOut {
+                    prog: job.name,
+                    stdout: &mut *job.stdout,
+                    stderr: &mut *job.stderr,
+                };
+                let _ = finish_unread(path.as_os_str(), show_name, job.cfg, &mut out);
                 return;
             }
             DirAction::Recurse => {
