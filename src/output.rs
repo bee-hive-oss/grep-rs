@@ -17,6 +17,8 @@ const UNKNOWN_OFFSET_WIDTH: usize = 19;
 // `cfg.initial_tab`.
 thread_local! {
     static INITIAL_TAB: Cell<bool> = const { Cell::new(false) };
+    /// `-z`: printed records end in NUL. `write_line` has no `Cfg`, same as `-T`.
+    static NULL_DATA: Cell<bool> = const { Cell::new(false) };
     static WIDTH_CACHE: RefCell<Option<WidthHit>> = const { RefCell::new(None) };
 }
 
@@ -32,6 +34,17 @@ fn tab_enabled() -> bool {
 
 fn sync_tab(cfg: &Cfg) {
     INITIAL_TAB.with(|flag| flag.set(cfg.initial_tab));
+    sync_null_data(cfg.null_data);
+}
+
+/// Record delimiter for `write_line`. Callers that hold `Cfg` refresh this
+/// before printing, and the `-z` parser sets it when the flag is seen.
+pub(crate) fn sync_null_data(on: bool) {
+    NULL_DATA.with(|flag| flag.set(on));
+}
+
+fn record_delim() -> u8 {
+    NULL_DATA.with(|flag| if flag.get() { 0 } else { b'\n' })
 }
 
 fn enable_initial_tab(ps: &mut crate::cli::Parse<'_>) {
@@ -182,7 +195,7 @@ pub(crate) fn write_line(
         stdout.write_all(b"\t")?;
     }
     stdout.write_all(buf)?;
-    stdout.write_all(b"\n")?;
+    stdout.write_all(&[record_delim()])?;
     Ok(())
 }
 
@@ -271,6 +284,8 @@ impl CtxOut<'_> {
     fn separator(&mut self, stdout: &mut dyn Write) -> io::Result<()> {
         if let Some(sep) = &self.cfg.group_sep {
             stdout.write_all(sep)?;
+            // GNU's prtext always ends the group separator with '\n', even
+            // when -z sets the record delimiter to NUL.
             stdout.write_all(b"\n")?;
         }
         Ok(())
@@ -396,6 +411,13 @@ mod tests {
         let mut err = Vec::new();
         let code = crate::cli::drive(&owned, &mut input, &mut out, &mut err);
         (code, out, err)
+    }
+
+    fn assert_out(args: &[&str], stdin: &[u8], code: i32, expect: &[u8]) {
+        let (got, out, err) = run(args, stdin);
+        assert_eq!(got, code, "{args:?} out={out:?} err={err:?}");
+        assert!(err.is_empty(), "{args:?} {err:?}");
+        assert_eq!(out, expect, "{args:?}");
     }
 
     /// Thirteen 2-byte lines. `a` is on lines 1, 3, 5, and 13. Size is 26.
@@ -608,6 +630,110 @@ Try 'grep --help' for more information.\n"
     fn unrecognized(opt: &str) -> Vec<u8> {
         format!("grep: unrecognized option '{opt}'\nTry 'grep --help' for more information.\n")
             .into_bytes()
+    }
+
+    #[test]
+    fn null_data_ends_records_with_nul() {
+        assert_out(&["grep", "-z", "a"], b"a\0b\nc\0d", 0, b"a\0");
+        assert_out(&["grep", "-z", "."], b"a\0b\nc\0d", 0, b"a\0b\nc\0d\0");
+        assert_out(&["grep", "-z", "-o", "c"], b"a\0b\nc\0d", 0, b"c\0");
+        assert_out(
+            &["grep", "-z", "-n", "-o", "."],
+            b"a\0b\nc\0",
+            0,
+            b"1:a\x002:b\x002:\n\x002:c\0",
+        );
+
+        // `-T` still inserts its tab. The record end is NUL, not a newline.
+        let dir = Scratch::new("z-tab");
+        let f = dir.write("f", b"a\0b\nc\0d");
+        assert_out(&["grep", "-z", "-T", "-n", "c", &f], b"", 0, b"2:\tb\nc\0");
+
+        // No `-z`: the same writer still ends lines with a newline.
+        assert_out(&["grep", "a"], b"a\nb\n", 0, b"a\n");
+    }
+
+    #[test]
+    fn null_data_count_and_file_lists_keep_newline() {
+        let (code, out, err) = run(&["grep", "-z", "-c", "."], b"a\0b\nc\0d");
+        assert_eq!(code, 0);
+        assert!(err.is_empty(), "{err:?}");
+        assert_eq!(out, b"3\n");
+
+        let dir = Scratch::new("z-list");
+        let z = dir.write("z", b"a");
+        let f1 = dir.write("f1", b"a\nb\n");
+        let (code, out, err) = run(&["grep", "-z", "-H", "a", &z, &f1], b"");
+        assert_eq!(code, 0);
+        assert!(err.is_empty(), "{err:?}");
+        assert_eq!(out, format!("{z}:a\0{f1}:a\nb\n\0").into_bytes());
+
+        let (code, out, err) = run(&["grep", "-z", "--null", "-H", "a", &z, &z], b"");
+        assert_eq!(code, 0);
+        assert!(err.is_empty(), "{err:?}");
+        let mut expect = Vec::new();
+        expect.extend(z.as_bytes());
+        expect.push(0);
+        expect.extend_from_slice(b"a\0");
+        expect.extend(z.as_bytes());
+        expect.push(0);
+        expect.extend_from_slice(b"a\0");
+        assert_eq!(out, expect);
+
+        assert_out(
+            &["grep", "-z", "-l", "a", &z],
+            b"",
+            0,
+            format!("{z}\n").as_bytes(),
+        );
+        assert_out(
+            &["grep", "-z", "-L", "nope", &z],
+            b"",
+            1,
+            format!("{z}\n").as_bytes(),
+        );
+
+        let mut nul_name = z.as_bytes().to_vec();
+        nul_name.push(0);
+        assert_out(&["grep", "-z", "-Z", "-l", "a", &z], b"", 0, &nul_name);
+
+        assert_out(
+            &["grep", "-z", "-H", "-c", ".", &f1],
+            b"",
+            0,
+            format!("{f1}:1\n").as_bytes(),
+        );
+    }
+
+    #[test]
+    fn null_data_context_uses_nul() {
+        let data = b"a\0b\nc\0d";
+        let (code, out, err) = run(&["grep", "-z", "-A1", "b"], data);
+        assert_eq!(code, 0);
+        assert!(err.is_empty(), "{err:?}");
+        assert_eq!(out, b"b\nc\0d\0");
+
+        assert_out(&["grep", "-z", "-B1", "c"], data, 0, b"a\0b\nc\0");
+        assert_out(
+            &["grep", "-z", "-n", "-C1", "b"],
+            b"a\0b\nc\0d\0e",
+            0,
+            b"1-a\x002:b\nc\x003-d\0",
+        );
+
+        // A gap prints the group separator. GNU ends that separator with a newline.
+        assert_out(
+            &["grep", "-z", "-n", "-A1", "a"],
+            b"a\0x\0y\0a\0",
+            0,
+            b"1:a\x002-x\0--\n4:a\0",
+        );
+        assert_out(
+            &["grep", "-z", "--group-separator=ZZ", "-n", "-A1", "a"],
+            b"a\0x\0y\0a\0",
+            0,
+            b"1:a\x002-x\0ZZ\n4:a\0",
+        );
     }
 
     #[test]

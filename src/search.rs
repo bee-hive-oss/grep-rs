@@ -45,9 +45,11 @@ pub(crate) fn search_reader<R: Read>(
     out: &mut SearchOut<'_>,
     run: &mut Run,
 ) -> io::Result<()> {
-    // `-a` never looks at NULs. Binary and `-I` share the 96 KiB reader so a
-    // NUL in a later buffer can still see lines already printed.
+    // `-a` never looks at NULs. `-z` uses NUL as the record end, so those
+    // bytes are not a binary marker. Binary and `-I` share the 96 KiB reader
+    // so a NUL in a later buffer can still see lines already printed.
     // `-m0` selects nothing and does not read the file. `-L` still prints the name.
+    crate::output::sync_null_data(cfg.null_data);
     if cfg.max_count == Some(0) {
         let scan = Scan {
             name,
@@ -62,7 +64,7 @@ pub(crate) fn search_reader<R: Read>(
         };
         return finish_scan(&scan, out);
     }
-    if cfg.binary == BinaryMode::Text {
+    if cfg.null_data || cfg.binary == BinaryMode::Text {
         search_by_line(name, show_name, reader, cfg, compiled, out, run)
     } else {
         search_by_buffer(name, show_name, reader, cfg, compiled, out, run)
@@ -78,6 +80,7 @@ fn search_by_line<R: Read>(
     out: &mut SearchOut<'_>,
     run: &mut Run,
 ) -> io::Result<()> {
+    let delim = if cfg.null_data { b'\0' } else { b'\n' };
     let mut reader = BufReader::new(reader);
     let mut buf = Vec::new();
     let mut scan = Scan {
@@ -95,13 +98,13 @@ fn search_by_line<R: Read>(
     let mut pulled = 0u64;
     loop {
         buf.clear();
-        let n = reader.read_until(b'\n', &mut buf)?;
+        let n = reader.read_until(delim, &mut buf)?;
         if n == 0 {
             break;
         }
         pulled += n as u64;
         let raw_len = n as u64;
-        if buf.last() == Some(&b'\n') {
+        if buf.last() == Some(&delim) {
             buf.pop();
         }
         if on_line(&mut scan, out, &mut ctx, run, &buf, raw_len)? == Step::Done {
@@ -371,13 +374,7 @@ fn finish_scan(scan: &Scan<'_>, out: &mut SearchOut<'_>) -> io::Result<()> {
 /// Trailing context is printed, then the offset returns to the end of the last
 /// selected line. `-q` keeps the read-ahead. `-l` and `-L` with `-m` read on
 /// to EOF. In-process tests do not run as `grep`, so they do not touch fd 0.
-fn settle_stdin<R: Read>(
-    name: &str,
-    cfg: &Cfg,
-    scan: &Scan<'_>,
-    read_total: u64,
-    reader: &mut R,
-) {
+fn settle_stdin<R: Read>(name: &str, cfg: &Cfg, scan: &Scan<'_>, read_total: u64, reader: &mut R) {
     if name != "(standard input)" {
         return;
     }
@@ -915,25 +912,40 @@ pub(crate) fn parse_max_count_long(
     set_max_count(ps, &raw, stderr)
 }
 
-/// `-z` is not implemented. Reject it as an unknown short option, and do not
-/// consume the rest of the cluster or the next argument.
+fn enable_null_data(ps: &mut crate::cli::Parse<'_>) {
+    ps.cfg.null_data = true;
+    crate::output::sync_null_data(true);
+}
+
+/// `-z` inside a cluster. The cluster continues (`-za` is `-z -a`).
 pub(crate) fn parse_null_data_short(
     ps: &mut crate::cli::Parse<'_>,
     _arg: &str,
     _inline: Option<&str>,
-    stderr: &mut dyn Write,
+    _stderr: &mut dyn Write,
 ) -> Result<(), i32> {
-    Err(crate::cli::bad_opt(ps.name, "-z", stderr))
+    enable_null_data(ps);
+    Ok(())
 }
 
-/// `--null-data` is not implemented. Reject the argument exactly as written.
+/// `--null-data`. An attached value is an error, same as other flags.
 pub(crate) fn parse_null_data_long(
     ps: &mut crate::cli::Parse<'_>,
-    arg: &str,
-    _inline: Option<&str>,
+    _arg: &str,
+    inline: Option<&str>,
     stderr: &mut dyn Write,
 ) -> Result<(), i32> {
-    Err(crate::cli::bad_opt(ps.name, arg, stderr))
+    if inline.is_some() {
+        let name = ps.name;
+        let _ = writeln!(
+            stderr,
+            "{name}: option '--null-data' doesn't allow an argument"
+        );
+        let _ = crate::cli::usage(ps.name, stderr);
+        return Err(2);
+    }
+    enable_null_data(ps);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -950,6 +962,13 @@ mod tests {
         let mut err = Vec::new();
         let code = crate::cli::drive(&owned, &mut input, &mut out, &mut err);
         (code, out, err)
+    }
+
+    fn assert_out(args: &[&str], stdin: &[u8], code: i32, expect: &[u8]) {
+        let (got, out, err) = run(args, stdin);
+        assert_eq!(got, code, "{args:?} out={out:?} err={err:?}");
+        assert!(err.is_empty(), "{args:?} {err:?}");
+        assert_eq!(out, expect, "{args:?}");
     }
 
     const LINES: &[u8] = b"a\nb\na\nc\na\n";
@@ -1079,26 +1098,117 @@ Try 'grep --help' for more information.\n"
         assert!(err.is_empty());
     }
 
-    fn unrecognized(opt: &str) -> Vec<u8> {
-        format!("grep: unrecognized option '{opt}'\nTry 'grep --help' for more information.\n")
-            .into_bytes()
+    const RECORDS: &[u8] = b"a\0b\nc\0d";
+
+    #[test]
+    fn null_data_splits_records_on_nul() {
+        assert_out(&["grep", "-z", "a"], RECORDS, 0, b"a\0");
+        assert_out(&["grep", "-z", "b"], RECORDS, 0, b"b\nc\0");
+
+        // A newline inside the record stays. The number and offset name the record.
+        assert_out(&["grep", "-z", "-n", "c"], RECORDS, 0, b"2:b\nc\0");
+        assert_out(&["grep", "-z", "-b", "c"], RECORDS, 0, b"2:b\nc\0");
+        assert_out(&["grep", "-z", "-n", "-b", "c"], RECORDS, 0, b"2:2:b\nc\0");
+        assert_out(&["grep", "-z", "-o", "c"], RECORDS, 0, b"c\0");
+        assert_out(&["grep", "-z", "-b", "-o", "c"], RECORDS, 0, b"4:c\0");
+
+        // The count itself still ends in a newline. Every record matches `.`.
+        assert_out(&["grep", "-z", "-c", "."], RECORDS, 0, b"3\n");
+        assert_out(&["grep", "-z", "."], RECORDS, 0, b"a\0b\nc\0d\0");
+
+        // No trailing NUL on the last record: still printed, and ended by NUL.
+        assert_out(&["grep", "-z", "d"], RECORDS, 0, b"d\0");
+        assert_out(&["grep", "-z", "-v", "a"], RECORDS, 0, b"b\nc\0d\0");
+
+        // `-x` is the whole record. `b\nc` is not `b`.
+        assert_out(&["grep", "-z", "-x", "b"], RECORDS, 1, b"");
+        assert_out(&["grep", "-z", "-x", "b"], b"b\0b\n\0", 0, b"b\0");
+        assert_out(&["grep", "-z", "-F", "b\nc"], RECORDS, 0, b"b\nc\0");
+        assert_out(
+            &["grep", "-z", "-w", "b"],
+            b"ab\0b c\0(b)\0",
+            0,
+            b"b c\0(b)\0",
+        );
+        assert_out(&["grep", "-z", "-i", "b"], b"a\0B\0", 0, b"B\0");
+
+        // An empty record is a line. `.` does not select it.
+        assert_out(&["grep", "-z", "-n", "^$"], b"a\0\0b", 0, b"2:\0");
+        assert_out(&["grep", "-z", "-n", "."], b"a\0\0b", 0, b"1:a\x003:b\0");
+
+        // `-z` does not swallow the next flag in the cluster.
+        assert_out(&["grep", "-zn", "c"], RECORDS, 0, b"2:b\nc\0");
+        assert_out(&["grep", "-za", "a"], b"a\0b", 0, b"a\0");
+        assert_out(&["grep", "--null-data", "b"], RECORDS, 0, b"b\nc\0");
+        assert_out(&["grep", "--null-d", "a"], RECORDS, 0, b"a\0");
+
+        // `-m` stops after NUM selected records and still prints that record's NUL.
+        assert_out(&["grep", "-z", "-m1", "."], b"a\0b\0", 0, b"a\0");
+
+        // Without `-z`, a newline is still the line end.
+        assert_out(&["grep", "a"], b"a\nb\n", 0, b"a\n");
     }
 
     #[test]
-    fn null_data_hooks_still_reject() {
-        let cases = [
-            ("-z", "-z"),
-            ("-nz", "-z"),
-            ("-za", "-z"),
-            ("--null-data", "--null-data"),
-            ("--null-data=x", "--null-data=x"),
-            ("--null-d", "--null-d"),
-        ];
-        for (arg, shown) in cases {
-            let (code, out, err) = run(&["grep", arg, "a"], b"a\nb\n");
+    fn null_data_anchors_use_record_edges() {
+        let input = b"a\nb\0";
+        for pat in ["^c", "c$", "^b", "a$"] {
+            let (code, out, err) = run(&["grep", "-z", pat], input);
+            assert_eq!(code, 1, "{pat}");
+            assert!(out.is_empty(), "{pat} {out:?}");
+            assert!(err.is_empty(), "{pat} {err:?}");
+        }
+        for pat in ["^a", "b$"] {
+            let (code, out, err) = run(&["grep", "-z", pat], input);
+            assert_eq!(code, 0, "{pat}");
+            assert_eq!(out, b"a\nb\0", "{pat}");
+            assert!(err.is_empty(), "{pat} {err:?}");
+        }
+        // `.` may cross the embedded newline. `^` and `$` stay at the NUL.
+        let (code, out, err) = run(&["grep", "-z", "a.b"], input);
+        assert_eq!(code, 0);
+        assert_eq!(out, b"a\nb\0");
+        assert!(err.is_empty(), "{err:?}");
+        assert_out(&["grep", "-z", "^[ab]*$"], input, 1, b"");
+    }
+
+    #[test]
+    fn null_data_is_not_binary() {
+        let data = b"a\0b\nfoo\n";
+        let (code, out, err) = run(&["grep", "a"], data);
+        assert_eq!(code, 0);
+        assert!(out.is_empty(), "{out:?}");
+        assert_eq!(err, b"grep: (standard input): binary file matches\n");
+
+        let (code, out, err) = run(&["grep", "-z", "a"], data);
+        assert_eq!(code, 0);
+        assert_eq!(out, b"a\0");
+        assert!(err.is_empty(), "{err:?}");
+
+        // `-I` drops a file that contains a NUL, unless `-z` made those NULs records.
+        let (code, out, err) = run(&["grep", "-I", "a"], b"a\0b\n");
+        assert_eq!(code, 1);
+        assert!(out.is_empty(), "{out:?}");
+        assert!(err.is_empty(), "{err:?}");
+        let (code, out, err) = run(&["grep", "-z", "-I", "b"], b"a\0b");
+        assert_eq!(code, 0);
+        assert_eq!(out, b"b\0");
+        assert!(err.is_empty(), "{err:?}");
+    }
+
+    #[test]
+    fn null_data_long_option_rejects_argument() {
+        for arg in ["--null-data=x", "--null-d=x"] {
+            let (code, out, err) = run(&["grep", arg, "a"], b"a\n");
             assert_eq!(code, 2, "{arg}");
             assert!(out.is_empty(), "{arg} {out:?}");
-            assert_eq!(err, unrecognized(shown), "{arg}");
+            assert_eq!(
+                err,
+                b"grep: option '--null-data' doesn't allow an argument\n\
+Usage: grep [OPTION]... PATTERNS [FILE]...\n\
+Try 'grep --help' for more information.\n",
+                "{arg}"
+            );
         }
     }
 
@@ -1177,6 +1287,28 @@ Try 'grep --help' for more information.\n"
         assert_eq!(code, 0);
         assert!(err.is_empty(), "{err:?}");
         assert_eq!(out, b"a\nb\nb\nc\nd\n");
+    }
+
+    #[test]
+    fn null_data_max_count_seeks_back_to_record_end() {
+        let dir = scratch("zseek");
+        std::fs::write(dir.join("m"), b"a\0b\0c\0").unwrap();
+        let (code, out, err) = run_sh(&dir, r#"{ "$GREP" -z -m1 a; cat; } < m"#);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(code, 0);
+        assert!(err.is_empty(), "{err:?}");
+        assert_eq!(out, b"a\0b\0c\0");
+    }
+
+    #[test]
+    fn null_data_max_count_with_after_seeks_to_selected_record() {
+        let dir = scratch("zseeka");
+        std::fs::write(dir.join("m"), b"a\0b\0c\0d\0").unwrap();
+        let (code, out, err) = run_sh(&dir, r#"{ "$GREP" -z -m1 -A1 a; cat; } < m"#);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(code, 0);
+        assert!(err.is_empty(), "{err:?}");
+        assert_eq!(out, b"a\0b\0b\0c\0d\0");
     }
 
     #[test]
