@@ -6,7 +6,7 @@ use std::os::unix::ffi::OsStrExt;
 
 use crate::cli::Cfg;
 use crate::regex;
-use crate::search::match_spans;
+use crate::search::{is_garbled, match_spans};
 
 /// Digits in `INTMAX_MAX`. GNU uses this when the file size is not a regular
 /// file's `st_size` (standard input, a pipe, a device).
@@ -188,6 +188,7 @@ pub(crate) fn write_line(
     Ok(())
 }
 
+/// Returns whether some match was left out, see `is_garbled`.
 pub(crate) fn write_only_matches(
     stdout: &mut dyn Write,
     cfg: &Cfg,
@@ -195,9 +196,14 @@ pub(crate) fn write_only_matches(
     head: &LineHead<'_>,
     start: u64,
     buf: &[u8],
-) -> io::Result<()> {
+) -> io::Result<bool> {
     sync_tab(cfg);
+    let mut garbled = false;
     for (s, e) in match_spans(buf, cfg, compiled) {
+        if is_garbled(cfg, &buf[s..e]) {
+            garbled = true;
+            continue;
+        }
         let off = start + s as u64;
         write_line(
             stdout,
@@ -208,7 +214,7 @@ pub(crate) fn write_only_matches(
             &buf[s..e],
         )?;
     }
-    Ok(())
+    Ok(garbled)
 }
 
 pub(crate) struct Held {
@@ -229,6 +235,8 @@ pub(crate) struct CtxOut<'a> {
     pub(crate) group_open: bool,
     /// The last line printed from this file.
     pub(crate) last_lineno: Option<u64>,
+    /// See `is_garbled`.
+    pub(crate) garbled: bool,
 }
 
 impl CtxOut<'_> {
@@ -252,8 +260,16 @@ impl CtxOut<'_> {
             }
             self.emit(stdout, buf, lineno, start, true, compiled)?;
             self.group_open = true;
-            self.pending_after = self.cfg.after;
-            return Ok(());
+            if self.cfg.invert {
+                // GNU prints neighbors in one go, so nothing sets them apart.
+                self.last_lineno = Some(lineno);
+            }
+            if self.cfg.only_matching || !is_garbled(self.cfg, buf) {
+                self.pending_after = self.cfg.after;
+                return Ok(());
+            }
+            // The line was left out. It is still context for the next group.
+            self.pending_after = 0;
         }
         if self.pending_after > 0 {
             self.emit(stdout, buf, lineno, start, false, compiled)?;
@@ -291,11 +307,15 @@ impl CtxOut<'_> {
         compiled: &[regex::Regex],
     ) -> io::Result<()> {
         sync_tab(self.cfg);
+        if !self.cfg.only_matching && is_garbled(self.cfg, buf) {
+            self.garbled = true;
+            return Ok(());
+        }
         self.last_lineno = Some(lineno);
         if self.cfg.only_matching {
             // With `-v` the context lines are the ones that hold matches.
             if selected != self.cfg.invert {
-                write_only_matches(
+                self.garbled |= write_only_matches(
                     stdout,
                     self.cfg,
                     compiled,

@@ -3,6 +3,7 @@
 //! `--exclude-from` is read once into one list and applied to every file
 //! operand. A second open of a FIFO or of stdin is what hangs GNU grep 3.12.
 
+mod chars;
 mod cli;
 mod exclude;
 mod files;

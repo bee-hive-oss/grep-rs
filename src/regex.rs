@@ -7,6 +7,8 @@
 
 use std::collections::HashSet;
 
+use crate::chars::{self, Wide, unit_at};
+
 const DUP_MAX: i32 = 32767;
 const PAREN_LIMIT: usize = 16384;
 /// Deepest node nesting. The passes over the tree recurse once per level.
@@ -63,9 +65,11 @@ pub struct CompileError {
     pub warnings: Vec<Warning>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Class {
     bits: [u64; 4],
+    /// What else belongs to it in a UTF-8 locale.
+    wide: Vec<Wide>,
     neg: bool,
 }
 
@@ -84,7 +88,7 @@ enum Anc {
 #[derive(Clone, Debug)]
 enum Node {
     Empty,
-    Lit(u8),
+    Lit(u32),
     Any,
     Class(Class),
     Anchor(Anc),
@@ -104,7 +108,7 @@ enum Node {
 
 #[derive(Clone, Debug)]
 enum Tok {
-    Lit(u8),
+    Lit(u32),
     Any,
     Class(Class),
     Anchor(Anc),
@@ -117,7 +121,7 @@ enum Tok {
 
 #[derive(Clone, Copy, Debug)]
 enum Op {
-    Byte(u8),
+    Lit(u32),
     Any,
     Class(u32),
     Anchor(Anc),
@@ -136,6 +140,7 @@ pub struct Regex {
     /// Set only when the pattern has a back-reference.
     exact: Option<Prog>,
     nullable: bool,
+    utf8: bool,
     warnings: Vec<Warning>,
 }
 
@@ -143,16 +148,27 @@ impl Regex {
     pub fn warnings(&self) -> &[Warning] {
         &self.warnings
     }
+
+    /// A match is a word when neither neighbor is a word character. The line edges count.
+    pub fn word_bounded(&self, line: &[u8], start: usize, end: usize) -> bool {
+        !chars::word_before(line, start, self.utf8) && !chars::word_after(line, end, self.utf8)
+    }
 }
 
+#[cfg(test)]
 pub fn compile(pattern: &[u8], extended: bool) -> Result<Regex, CompileError> {
-    if let Err(message) = regex_check(pattern, extended) {
+    compile_in(pattern, extended, false)
+}
+
+/// `utf8` says whether the locale uses UTF-8. Otherwise each byte is a character.
+pub fn compile_in(pattern: &[u8], extended: bool, utf8: bool) -> Result<Regex, CompileError> {
+    if let Err(message) = regex_check(pattern, extended, utf8) {
         return Err(CompileError {
             message,
             warnings: Vec::new(),
         });
     }
-    match dfa_parse(pattern, extended) {
+    match dfa_parse(pattern, extended, utf8) {
         Ok((node, warnings, refs)) => {
             if states(&node) > STATE_LIMIT.max(4 * pattern.len() as u64) {
                 return Err(CompileError {
@@ -160,7 +176,7 @@ pub fn compile(pattern: &[u8], extended: bool) -> Result<Regex, CompileError> {
                     warnings,
                 });
             }
-            Ok(finish(node, warnings, refs))
+            Ok(finish(node, warnings, refs, utf8))
         }
         Err((warnings, message)) => Err(CompileError { message, warnings }),
     }
@@ -170,7 +186,7 @@ pub fn is_match(re: &Regex, text: &[u8], ignore_case: bool) -> bool {
     if re.nullable {
         return true;
     }
-    if let Some(lit) = &re.literal {
+    if let Some(lit) = usable_literal(re, ignore_case) {
         return lit_has(text, lit, ignore_case);
     }
     leftmost_longest(re, text, ignore_case).is_some()
@@ -201,33 +217,49 @@ pub fn leftmost_longest_within(
     if min_start > max_end {
         return None;
     }
-    if let Some(lit) = &re.literal {
+    if let Some(lit) = usable_literal(re, ignore_case) {
         return find_lit(&text[..max_end], lit, ignore_case, min_start);
     }
     let span = thompson(&re.loose, text, ignore_case, min_start, max_end)?;
     match &re.exact {
         None => Some(span),
         // No match can start before the loose one.
-        Some(prog) => (span.0..=max_end)
-            .find_map(|start| Some((start, back_longest(prog, text, ignore_case, start, max_end)?))),
+        Some(prog) => {
+            let mut start = span.0;
+            while start <= max_end {
+                if let Some(end) = back_longest(prog, text, ignore_case, start, max_end) {
+                    return Some((start, end));
+                }
+                start = chars::step(text, start, re.utf8);
+            }
+            None
+        }
     }
 }
 
+/// The plain bytes to look for. With `-i`, UTF-8 has more pairs of cases than bytes
+/// can show. Among the ASCII letters only `i` and `s` have one, `\u{131}` and `\u{17f}`.
+fn usable_literal(re: &Regex, ignore_case: bool) -> Option<&Vec<u8>> {
+    let plain = |b: &u8| b.is_ascii() && !b"iIsS".contains(b);
+    re.literal.as_ref().filter(|lit| !(ignore_case && re.utf8) || lit.iter().all(plain))
+}
+
 /// `refs` has bit `n - 1` set when the pattern uses `\n`.
-fn finish(node: Node, warnings: Vec<Warning>, refs: u16) -> Regex {
+fn finish(node: Node, warnings: Vec<Warning>, refs: u16, utf8: bool) -> Regex {
     let node = simplify(node);
     let nullable = is_nullable(&node);
-    let literal = if refs == 0 { literal_of(&node) } else { None };
-    let loose = if literal.is_some() {
+    let literal = if refs == 0 { literal_of(&node, utf8) } else { None };
+    let loose = if literal.is_some() && !utf8 {
         Prog::default()
     } else {
-        compile_prog(&node, 0)
+        compile_prog(&node, 0, utf8)
     };
     Regex {
         literal,
         loose,
-        exact: (refs != 0).then(|| compile_prog(&node, refs)),
+        exact: (refs != 0).then(|| compile_prog(&node, refs, utf8)),
         nullable,
+        utf8,
         warnings,
     }
 }
@@ -329,30 +361,45 @@ fn space_bits() -> [u64; 4] {
     class_named(b"space").unwrap()
 }
 
-fn is_word_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_'
-}
-
-fn class_hit(class: &Class, b: u8, ignore_case: bool) -> bool {
-    let mut hit = bit_has(&class.bits, b);
-    if ignore_case && b.is_ascii_alphabetic() {
-        hit = hit || bit_has(&class.bits, b ^ 0x20);
+impl Class {
+    fn hit(&self, unit: u32, ignore_case: bool, utf8: bool) -> bool {
+        // A byte that is no character matches neither a class nor its complement.
+        if unit >= chars::BAD {
+            return false;
+        }
+        let has = |unit: u32| match u8::try_from(unit) {
+            Ok(b) if !utf8 || b < 0x80 => bit_has(&self.bits, b),
+            _ => self.wide.iter().any(|wide| wide.has(unit)),
+        };
+        let mut hit = has(unit);
+        if ignore_case && !hit {
+            hit = if !utf8 || (unit < 0x80 && self.wide.is_empty()) {
+                (unit as u8).is_ascii_alphabetic() && has(unit ^ 0x20)
+            } else {
+                // Few characters have another case, so asking for each is cheap enough.
+                chars::cases(unit).into_iter().any(has)
+            };
+        }
+        hit != self.neg
     }
-    if class.neg { !hit } else { hit }
 }
 
-fn byte_eq(hay: u8, pat: u8, ignore_case: bool) -> bool {
-    hay == pat || (ignore_case && hay.eq_ignore_ascii_case(&pat))
+fn unit_eq(unit: u32, pat: u32, ignore_case: bool, utf8: bool) -> bool {
+    unit == pat || (ignore_case && chars::folds_to(pat, unit, utf8))
 }
 
 // --- brackets ----------------------------------------------------------------
 
 enum Elem {
-    Byte(u8),
-    Class([u64; 4]),
+    Unit(u32),
+    Class([u64; 4], Option<Wide>),
 }
 
-fn parse_bracket(src: &[u8], i: &mut usize) -> Result<(Class, bool), &'static str> {
+fn parse_bracket(
+    src: &[u8],
+    i: &mut usize,
+    utf8: bool,
+) -> Result<(Class, bool), &'static str> {
     *i += 1;
     if *i >= src.len() {
         return Err(BADPAT);
@@ -366,7 +413,11 @@ fn parse_bracket(src: &[u8], i: &mut usize) -> Result<(Class, bool), &'static st
         *i += 1;
     }
     let body_start = *i;
-    let mut bits = [0u64; 4];
+    let mut class = Class {
+        bits: [0u64; 4],
+        wide: Vec::new(),
+        neg,
+    };
     let mut first = true;
     let mut special = false;
     loop {
@@ -381,9 +432,9 @@ fn parse_bracket(src: &[u8], i: &mut usize) -> Result<(Class, bool), &'static st
                 && body[0] == b':'
                 && body[body.len() - 1] == b':'
                 && body.iter().any(|c| *c != b':');
-            return Ok((Class { bits, neg }, confusing));
+            return Ok((class, confusing));
         }
-        let elem = bracket_elem(src, i, first)?;
+        let elem = bracket_elem(src, i, first, utf8)?;
         first = false;
         let ranged = *i < src.len() && src[*i] == b'-' && *i + 1 < src.len() && src[*i + 1] != b']';
         if ranged {
@@ -391,22 +442,27 @@ fn parse_bracket(src: &[u8], i: &mut usize) -> Result<(Class, bool), &'static st
                 return Err(EBRACK);
             }
             *i += 1;
-            let end = bracket_elem(src, i, true)?;
-            add_range(&mut bits, &elem, &end, &mut special)?;
+            let end = bracket_elem(src, i, true, utf8)?;
+            add_range(&mut class, &elem, &end, &mut special, utf8)?;
         } else {
-            add_elem(&mut bits, &elem, &mut special)?;
+            add_elem(&mut class, &elem, &mut special, utf8);
         }
     }
 }
 
-fn bracket_elem(src: &[u8], i: &mut usize, accept_hyphen: bool) -> Result<Elem, &'static str> {
+fn bracket_elem(
+    src: &[u8],
+    i: &mut usize,
+    accept_hyphen: bool,
+    utf8: bool,
+) -> Result<Elem, &'static str> {
     if *i >= src.len() {
         return Err(EBRACK);
     }
     if src[*i] == b'[' && *i + 1 < src.len() {
         let k = src[*i + 1];
         if k == b':' || k == b'.' || k == b'=' {
-            return bracket_symbol(src, i, k);
+            return bracket_symbol(src, i, k, utf8);
         }
     }
     let c = src[*i];
@@ -418,11 +474,17 @@ fn bracket_elem(src: &[u8], i: &mut usize, accept_hyphen: bool) -> Result<Elem, 
             return Err(ERANGE);
         }
     }
-    *i += 1;
-    Ok(Elem::Byte(c))
+    let (unit, len) = unit_at(src, *i, utf8).ok_or(EBRACK)?;
+    *i += len;
+    Ok(Elem::Unit(unit))
 }
 
-fn bracket_symbol(src: &[u8], i: &mut usize, delim: u8) -> Result<Elem, &'static str> {
+fn bracket_symbol(
+    src: &[u8],
+    i: &mut usize,
+    delim: u8,
+    utf8: bool,
+) -> Result<Elem, &'static str> {
     *i += 2;
     let mut name = Vec::new();
     loop {
@@ -446,47 +508,54 @@ fn bracket_symbol(src: &[u8], i: &mut usize, delim: u8) -> Result<Elem, &'static
     match delim {
         b':' => {
             let bits = class_named(&name).ok_or(ECTYPE)?;
-            Ok(Elem::Class(bits))
+            Ok(Elem::Class(bits, Wide::named(&name)))
         }
         b'.' | b'=' => {
-            if name.len() != 1 {
-                return Err(ECOLLATE);
+            match unit_at(&name, 0, utf8) {
+                Some((unit, len)) if len == name.len() => Ok(Elem::Unit(unit)),
+                _ => Err(ECOLLATE),
             }
-            Ok(Elem::Byte(name[0]))
         }
         _ => Err(EBRACK),
     }
 }
 
-fn add_elem(bits: &mut [u64; 4], elem: &Elem, special: &mut bool) -> Result<(), &'static str> {
+fn add_elem(class: &mut Class, elem: &Elem, special: &mut bool, utf8: bool) {
     match elem {
-        Elem::Byte(c) => bit_set(bits, *c),
-        Elem::Class(mask) => {
+        Elem::Unit(unit) => add_units(class, *unit, *unit, utf8),
+        Elem::Class(mask, wide) => {
             *special = true;
-            bit_or(bits, mask);
+            bit_or(&mut class.bits, mask);
+            class.wide.extend(wide);
         }
     }
-    Ok(())
 }
 
 fn add_range(
-    bits: &mut [u64; 4],
+    class: &mut Class,
     start: &Elem,
     end: &Elem,
     special: &mut bool,
+    utf8: bool,
 ) -> Result<(), &'static str> {
     *special = true;
     match (start, end) {
-        (Elem::Byte(a), Elem::Byte(b)) => {
-            if a > b {
-                return Err(ERANGE);
-            }
-            for c in *a..=*b {
-                bit_set(bits, c);
-            }
+        (Elem::Unit(a), Elem::Unit(b)) if a <= b => {
+            add_units(class, *a, *b, utf8);
             Ok(())
         }
         _ => Err(ERANGE),
+    }
+}
+
+/// Adds the units from `low` to `high`, by code point.
+fn add_units(class: &mut Class, low: u32, high: u32, utf8: bool) {
+    let narrow = if utf8 { 0x80 } else { 0x100 };
+    for b in low..=high.min(narrow - 1) {
+        bit_set(&mut class.bits, b as u8);
+    }
+    if high >= narrow {
+        class.wide.push(Wide::Range(low.max(narrow), high));
     }
 }
 
@@ -499,7 +568,7 @@ struct RFrame {
     group_id: Option<u32>,
 }
 
-fn regex_check(src: &[u8], ext: bool) -> Result<(), &'static str> {
+fn regex_check(src: &[u8], ext: bool, utf8: bool) -> Result<(), &'static str> {
     let mut i = 0usize;
     let mut frames = vec![RFrame {
         init: 0,
@@ -576,7 +645,7 @@ fn regex_check(src: &[u8], ext: bool) -> Result<(), &'static str> {
             caret_here = false;
             continue;
         }
-        let anchor = read_atom(src, &mut i, ext, frames.last_mut().unwrap(), caret_here)?;
+        let anchor = read_atom(src, &mut i, ext, frames.last_mut().unwrap(), caret_here, utf8)?;
         caret_here = false;
         if !anchor {
             while dup_follows(src, i, ext) {
@@ -766,6 +835,7 @@ fn read_atom(
     ext: bool,
     fr: &mut RFrame,
     caret_here: bool,
+    utf8: bool,
 ) -> Result<bool, &'static str> {
     if src[*i] == b'\\' {
         if *i + 1 >= src.len() {
@@ -787,7 +857,7 @@ fn read_atom(
     } else {
         let c = src[*i];
         if c == b'[' {
-            let (_class, _confusing) = parse_bracket(src, i)?;
+            let (_class, _confusing) = parse_bracket(src, i, utf8)?;
             return Ok(false);
         }
         *i += 1;
@@ -830,6 +900,7 @@ struct Lx<'a> {
     s: &'a [u8],
     i: usize,
     ext: bool,
+    utf8: bool,
     laststart: bool,
     lasttok: Last,
     paren: i32,
@@ -840,17 +911,18 @@ type ParseOut = (Node, Vec<Warning>, u16);
 type LexOut = (Vec<Tok>, Vec<Warning>);
 type DfaFail = (Vec<Warning>, &'static str);
 
-fn dfa_parse(src: &[u8], ext: bool) -> Result<ParseOut, DfaFail> {
-    let (toks, warnings) = dfa_lex(src, ext)?;
+fn dfa_parse(src: &[u8], ext: bool, utf8: bool) -> Result<ParseOut, DfaFail> {
+    let (toks, warnings) = dfa_lex(src, ext, utf8)?;
     let (node, refs) = parse_toks(&toks).map_err(|m| (warnings.clone(), m))?;
     Ok((node, warnings, refs))
 }
 
-fn dfa_lex(src: &[u8], ext: bool) -> Result<LexOut, DfaFail> {
+fn dfa_lex(src: &[u8], ext: bool, utf8: bool) -> Result<LexOut, DfaFail> {
     let mut lx = Lx {
         s: src,
         i: 0,
         ext,
+        utf8,
         laststart: true,
         lasttok: Last::End,
         paren: 0,
@@ -876,7 +948,12 @@ impl<'a> Lx<'a> {
             if self.i + 1 >= self.s.len() {
                 return Err(EESCAPE);
             }
-            return self.escaped(self.s[self.i + 1]);
+            let next = self.s[self.i + 1];
+            if self.utf8 && next >= 0x80 {
+                self.i += 1;
+                return self.plain(next);
+            }
+            return self.escaped(next);
         }
         self.plain(c)
     }
@@ -895,10 +972,10 @@ impl<'a> Lx<'a> {
             b'>' => Ok(Some(self.anchor(Anc::Eow))),
             b'b' => Ok(Some(self.anchor(Anc::Word))),
             b'B' => Ok(Some(self.anchor(Anc::NotWord))),
-            b'w' => Ok(Some(self.class_tok(word_bits(), false))),
-            b'W' => Ok(Some(self.class_tok(word_bits(), true))),
-            b's' => Ok(Some(self.class_tok(space_bits(), false))),
-            b'S' => Ok(Some(self.class_tok(space_bits(), true))),
+            b'w' => Ok(Some(self.class_tok(word_bits(), Wide::Alpha, false))),
+            b'W' => Ok(Some(self.class_tok(word_bits(), Wide::Alpha, true))),
+            b's' => Ok(Some(self.class_tok(space_bits(), Wide::Space, false))),
+            b'S' => Ok(Some(self.class_tok(space_bits(), Wide::Space, true))),
             // A backslash before an operator is a literal when this syntax
             // spells that operator without a backslash. No stray warning:
             // the DFA lexer takes the normal_char path.
@@ -1051,7 +1128,7 @@ impl<'a> Lx<'a> {
                 Ok(Some(Tok::Any))
             }
             b'[' => {
-                let (class, confusing) = parse_bracket(self.s, &mut self.i)?;
+                let (class, confusing) = parse_bracket(self.s, &mut self.i, self.utf8)?;
                 if confusing {
                     return Err(CONFUSING);
                 }
@@ -1060,8 +1137,9 @@ impl<'a> Lx<'a> {
                 Ok(Some(Tok::Class(class)))
             }
             _ => {
-                self.i += 1;
-                Ok(Some(self.lit(c)))
+                let (unit, len) = unit_at(self.s, self.i, self.utf8).unwrap_or((c.into(), 1));
+                self.i += len;
+                Ok(Some(self.lit(unit)))
             }
         }
     }
@@ -1133,16 +1211,17 @@ impl<'a> Lx<'a> {
         Tok::Anchor(anc)
     }
 
-    fn class_tok(&mut self, bits: [u64; 4], neg: bool) -> Tok {
+    fn class_tok(&mut self, bits: [u64; 4], wide: Wide, neg: bool) -> Tok {
         self.laststart = false;
         self.lasttok = Last::Other;
-        Tok::Class(Class { bits, neg })
+        let wide = vec![wide];
+        Tok::Class(Class { bits, wide, neg })
     }
 
-    fn lit(&mut self, c: u8) -> Tok {
+    fn lit(&mut self, c: impl Into<u32>) -> Tok {
         self.laststart = false;
         self.lasttok = Last::Other;
-        Tok::Lit(c)
+        Tok::Lit(c.into())
     }
 
     fn stray_lit(&mut self, c: u8) -> Tok {
@@ -1363,7 +1442,7 @@ fn parse_toks(toks: &[Tok]) -> Result<(Node, u16), &'static str> {
                 i += 1;
             }
             Tok::Class(c) => {
-                frames.last_mut().unwrap().leaf(Node::Class(*c));
+                frames.last_mut().unwrap().leaf(Node::Class(c.clone()));
                 i += 1;
             }
             Tok::Anchor(a) => {
@@ -1469,30 +1548,34 @@ fn is_nullable(node: &Node) -> bool {
     }
 }
 
-fn literal_of(node: &Node) -> Option<Vec<u8>> {
+fn literal_of(node: &Node, utf8: bool) -> Option<Vec<u8>> {
     match node {
         Node::Empty => Some(Vec::new()),
-        Node::Lit(b) => Some(vec![*b]),
+        Node::Lit(unit) => {
+            let mut v = Vec::new();
+            chars::push_unit(&mut v, *unit, utf8);
+            Some(v)
+        }
         Node::Concat(xs) => {
             let mut v = Vec::new();
             for x in xs {
-                v.extend(literal_of(x)?);
+                v.extend(literal_of(x, utf8)?);
             }
             Some(v)
         }
-        Node::Group { inner, .. } => literal_of(inner),
+        Node::Group { inner, .. } => literal_of(inner, utf8),
         Node::Repeat {
             inner,
             min,
             max: Some(max),
         } if min == max && *min <= 8 => {
-            let piece = literal_of(inner)?;
+            let piece = literal_of(inner, utf8)?;
             if piece.len().saturating_mul(*min as usize) > 64 {
                 return None;
             }
             Some(piece.repeat(*min as usize))
         }
-        Node::Alt(xs) if xs.len() == 1 => literal_of(&xs[0]),
+        Node::Alt(xs) if xs.len() == 1 => literal_of(&xs[0], utf8),
         _ => None,
     }
 }
@@ -1546,11 +1629,13 @@ struct Prog {
     classes: Vec<Class>,
     /// Groups to capture, one bit each. Zero compiles `\n` as `.*`.
     refs: u16,
+    utf8: bool,
 }
 
-fn compile_prog(node: &Node, refs: u16) -> Prog {
+fn compile_prog(node: &Node, refs: u16, utf8: bool) -> Prog {
     let mut c = Prog {
         refs,
+        utf8,
         ..Prog::default()
     };
     c.compile(node);
@@ -1559,6 +1644,16 @@ fn compile_prog(node: &Node, refs: u16) -> Prog {
 }
 
 impl Prog {
+    /// Whether the state at `pc`, which reads one unit, takes this one.
+    fn accepts(&self, pc: u32, unit: u32, ignore_case: bool) -> bool {
+        match self.ops[pc as usize] {
+            Op::Lit(pat) => unit_eq(unit, pat, ignore_case, self.utf8),
+            Op::Any => unit < chars::BAD,
+            Op::Class(idx) => self.classes[idx as usize].hit(unit, ignore_case, self.utf8),
+            _ => false,
+        }
+    }
+
     fn here(&self) -> u32 {
         self.ops.len() as u32
     }
@@ -1572,8 +1667,8 @@ impl Prog {
     fn compile(&mut self, node: &Node) {
         match node {
             Node::Empty => {}
-            Node::Lit(b) => {
-                self.emit(Op::Byte(*b));
+            Node::Lit(unit) => {
+                self.emit(Op::Lit(*unit));
             }
             Node::Any => {
                 self.emit(Op::Any);
@@ -1581,7 +1676,7 @@ impl Prog {
             Node::Class(class) => {
                 // Copies of a repeated class share one entry.
                 if self.classes.last() != Some(class) {
-                    self.classes.push(*class);
+                    self.classes.push(class.clone());
                 }
                 self.emit(Op::Class(self.classes.len() as u32 - 1));
             }
@@ -1704,14 +1799,15 @@ fn thompson(
     let mut now: Vec<Th> = Vec::new();
     let mut next: Vec<Th> = Vec::new();
     let mut stack: Vec<u32> = Vec::new();
-    for pos in min_start..=max_end {
+    let mut pos = min_start;
+    while pos <= max_end {
         if best.is_none() {
             now.push(Th { pc: 0, start: pos });
         }
         if now.is_empty() {
             break;
         }
-        let byte = text[..max_end].get(pos).copied();
+        let unit = unit_at(&text[..max_end], pos, prog.utf8);
         for th in now.drain(..) {
             if best.is_some_and(|(start, _)| th.start > start) {
                 break;
@@ -1731,7 +1827,7 @@ fn thompson(
                         false
                     }
                     Op::Anchor(a) => {
-                        if anchor_ok(a, text, pos) {
+                        if anchor_ok(a, text, pos, prog.utf8) {
                             stack.push(pc + 1);
                         }
                         false
@@ -1740,10 +1836,8 @@ fn thompson(
                         consider(&mut best, th.start, pos);
                         false
                     }
-                    Op::Byte(b) => byte.is_some_and(|c| byte_eq(c, b, ignore_case)),
-                    Op::Any => byte.is_some(),
-                    Op::Class(idx) => {
-                        byte.is_some_and(|c| class_hit(&prog.classes[idx as usize], c, ignore_case))
+                    Op::Lit(_) | Op::Any | Op::Class(_) => {
+                        unit.is_some_and(|(unit, _)| prog.accepts(pc, unit, ignore_case))
                     }
                     Op::Save(_) | Op::BackRef(_) => unreachable!("only in `exact`"),
                 };
@@ -1756,6 +1850,7 @@ fn thompson(
             }
         }
         std::mem::swap(&mut now, &mut next);
+        pos += unit.map_or(1, |(_, len)| len);
     }
     best
 }
@@ -1768,16 +1863,16 @@ fn consider(best: &mut Option<(usize, usize)>, start: usize, end: usize) {
     }
 }
 
-fn anchor_ok(anc: Anc, text: &[u8], pos: usize) -> bool {
-    let left = pos > 0 && is_word_byte(text[pos - 1]);
-    let right = pos < text.len() && is_word_byte(text[pos]);
+fn anchor_ok(anc: Anc, text: &[u8], pos: usize, utf8: bool) -> bool {
+    let left = || chars::word_before(text, pos, utf8);
+    let right = || chars::word_after(text, pos, utf8);
     match anc {
         Anc::Bol | Anc::Buf => pos == 0,
         Anc::Eol | Anc::BufEnd => pos == text.len(),
-        Anc::Bow => !left && right,
-        Anc::Eow => left && !right,
-        Anc::Word => left != right,
-        Anc::NotWord => left == right,
+        Anc::Bow => !left() && right(),
+        Anc::Eow => left() && !right(),
+        Anc::Word => left() != right(),
+        Anc::NotWord => left() == right(),
     }
 }
 
@@ -1821,7 +1916,7 @@ fn back_longest(
                 }
                 None
             }
-            Op::Anchor(a) => anchor_ok(a, text, pos).then_some(0),
+            Op::Anchor(a) => anchor_ok(a, text, pos, prog.utf8).then_some(0),
             Op::Save(slot) => {
                 caps[slot as usize] = pos as u32;
                 Some(0)
@@ -1831,36 +1926,17 @@ fn back_longest(
                 // An unset or reopened group has no text to compare with.
                 readable
                     .get(caps[slot] as usize..caps[slot + 1] as usize)
-                    .filter(|cap| {
-                        readable[pos..]
-                            .get(..cap.len())
-                            .is_some_and(|here| eq_cap(cap, here, ignore_case))
-                    })
-                    .map(<[u8]>::len)
+                    .and_then(|cap| chars::repeats(cap, &readable[pos..], ignore_case, prog.utf8))
             }
-            Op::Byte(b) => readable
-                .get(pos)
-                .is_some_and(|&c| byte_eq(c, b, ignore_case))
-                .then_some(1),
-            Op::Any => (pos < max_end).then_some(1),
-            Op::Class(idx) => readable
-                .get(pos)
-                .is_some_and(|&c| class_hit(&prog.classes[idx as usize], c, ignore_case))
-                .then_some(1),
+            Op::Lit(_) | Op::Any | Op::Class(_) => unit_at(readable, pos, prog.utf8)
+                .filter(|&(unit, _)| prog.accepts(pc, unit, ignore_case))
+                .map(|(_, len)| len),
         };
         if let Some(len) = step {
             stack.push((pc + 1, pos + len, caps));
         }
     }
     best
-}
-
-fn eq_cap(cap: &[u8], text: &[u8], ignore_case: bool) -> bool {
-    if ignore_case {
-        cap.eq_ignore_ascii_case(text)
-    } else {
-        cap == text
-    }
 }
 
 #[cfg(test)]

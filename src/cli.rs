@@ -92,6 +92,8 @@ pub(crate) struct Cfg {
     pub(crate) whole_line: bool,
     pub(crate) recursive: bool,
     pub(crate) follow: bool,
+    /// The locale uses UTF-8. Otherwise each byte is a character.
+    pub(crate) utf8: bool,
     /// `-D read`. The default skips devices that `-r` finds below a directory.
     pub(crate) devices_read: bool,
     /// `Some(true)` is `-H`, `Some(false)` is `-h`, `None` is automatic.
@@ -164,13 +166,44 @@ pub(crate) fn dispatch(args: &[OsString]) -> i32 {
     };
     let stderr = io::stderr();
     let mut err = stderr.lock();
-    let code = drive(args, &mut input, &mut output, &mut err);
+    let code = drive_in(utf8_locale(), args, &mut input, &mut output, &mut err);
     // `--help` and `-lZ` leave an unfinished line behind, and its write can fail too.
     let _ = output.flush();
     code
 }
 
+/// Whether the locale uses UTF-8, going by the variables `setlocale` looks at.
+/// shortcut: a locale that is not installed counts too, where GNU falls back
+/// to the C locale. Asking the system needs `unsafe` or a dependency.
+fn utf8_locale() -> bool {
+    let name = ["LC_ALL", "LC_CTYPE", "LANG"]
+        .into_iter()
+        .filter_map(std::env::var_os)
+        .find(|value| !value.is_empty())
+        .unwrap_or_default();
+    is_utf8_name(&name.to_string_lossy())
+}
+
+/// `de_DE.UTF-8`, `C.utf8` and `en_US.UTF-8@euro`, but not `de_DE`.
+fn is_utf8_name(locale: &str) -> bool {
+    let codeset = locale.split_once('.').map_or("", |(_, rest)| rest);
+    let codeset = codeset.split('@').next().unwrap_or_default();
+    codeset.eq_ignore_ascii_case("utf-8") || codeset.eq_ignore_ascii_case("utf8")
+}
+
+/// The C locale, whatever the tests run in.
+#[cfg(test)]
 pub(crate) fn drive<S: AsRef<OsStr>>(
+    args: &[S],
+    stdin: &mut dyn Read,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> i32 {
+    drive_in(false, args, stdin, stdout, stderr)
+}
+
+pub(crate) fn drive_in<S: AsRef<OsStr>>(
+    utf8: bool,
     args: &[S],
     stdin: &mut dyn Read,
     stdout: &mut dyn Write,
@@ -178,10 +211,14 @@ pub(crate) fn drive<S: AsRef<OsStr>>(
 ) -> i32 {
     let args: Vec<OsString> = args.iter().map(|a| a.as_ref().to_owned()).collect();
     let name = program_name(&args);
-    let cfg = match parse_args(&args, &name, stdin, stdout, stderr) {
+    let mut cfg = match parse_args(&args, &name, stdin, stdout, stderr) {
         Ok(cfg) => cfg,
         Err(code) => return code,
     };
+    cfg.utf8 = utf8;
+    if utf8 && cfg.fixed && (cfg.ignore_case || cfg.whole_word) {
+        quote_patterns(&mut cfg);
+    }
     let compiled = if cfg.fixed {
         Vec::new()
     } else {
@@ -309,6 +346,7 @@ fn parse_args(
         whole_line: false,
         recursive: false,
         follow: false,
+        utf8: false,
         devices_read: false,
         filename: None,
         quiet: false,
@@ -1012,6 +1050,22 @@ fn push_file_pats(dst: &mut Vec<Pat>, path: &OsStr, lines: Vec<Vec<u8>>) {
     }
 }
 
+/// Turns `-F` strings into basic regular expressions. The `-F` search compares
+/// bytes, which is too simple for `-i` and `-w` in a UTF-8 locale.
+fn quote_patterns(cfg: &mut Cfg) {
+    cfg.fixed = false;
+    for pat in &mut cfg.patterns {
+        let mut quoted = Vec::new();
+        for &b in &pat.text {
+            if br"\[.*^$".contains(&b) {
+                quoted.push(b'\\');
+            }
+            quoted.push(b);
+        }
+        pat.text = quoted;
+    }
+}
+
 fn compile_patterns(
     cfg: &Cfg,
     name: &str,
@@ -1021,7 +1075,7 @@ fn compile_patterns(
     let mut errors: Vec<(&Pat, regex::CompileError)> = Vec::new();
     let mut warnings = Vec::new();
     for pat in &cfg.patterns {
-        match regex::compile(&pat.text, cfg.extended) {
+        match regex::compile_in(&pat.text, cfg.extended, cfg.utf8) {
             Ok(re) => {
                 for w in re.warnings() {
                     warnings.push(w.message());
@@ -1246,6 +1300,81 @@ Try 'grep --help' for more information.\n"
         assert_eq!(run_grep_bytes(&["grep", "-m", " -1", "."], abc).1, abc);
         for number in ["", "+", "1 ", "- 1", "-1", "1k", "++1"] {
             assert_eq!(run_grep_bytes(&["grep", "-A", number, "a"], abc).0, 2, "{number:?}");
+        }
+    }
+
+    #[test]
+    fn utf8_locales_are_recognized_by_name() {
+        for name in ["de_DE.UTF-8", "C.utf8", "en_US.UTF-8@euro"] {
+            assert!(is_utf8_name(name), "{name}");
+        }
+        for name in ["", "C", "POSIX", "de_DE", "de_DE.ISO-8859-15@euro", "UTF-8"] {
+            assert!(!is_utf8_name(name), "{name}");
+        }
+    }
+
+    fn run_utf8(args: &[&str], stdin: &[u8]) -> (i32, String, String) {
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = drive_in(true, args, &mut Cursor::new(stdin), &mut out, &mut err);
+        let text = |bytes| String::from_utf8_lossy(bytes).into_owned();
+        (code, text(&out), text(&err))
+    }
+
+    #[test]
+    fn characters_are_whole_in_a_utf8_locale() {
+        for (args, text, want) in [
+            (&["grep", "Gr.\u{df}e"][..], "Gr\u{fc}\u{df}e\n", "Gr\u{fc}\u{df}e\n"),
+            (&["grep", "-o", "."], "\u{fc}\u{20ac}\n", "\u{fc}\n\u{20ac}\n"),
+            (&["grep", "-oE", "\u{fc}+"], "a\u{fc}\u{fc}b\n", "\u{fc}\u{fc}\n"),
+            (&["grep", "-ob", "[^a]"], "a\u{fc}\n", "1:\u{fc}\n"),
+            (&["grep", "-o", "[\u{e4}-\u{f6}]"], "\u{fc}\u{e9}\n", "\u{e9}\n"),
+            (&["grep", "-o", "[[:alpha:]]*"], "\u{e9}t\u{e9} 1\n", "\u{e9}t\u{e9}\n"),
+            (&["grep", "-oE", r"(.)\1"], "a\u{fc}\u{fc}\n", "\u{fc}\u{fc}\n"),
+            // A letter next to the match keeps it from being a word.
+            (&["grep", "-w", "a"], "\u{fc}a\na \u{fc}\n", "a \u{fc}\n"),
+            (&["grep", "-ow", "a"], "\u{b2}a\n", "a\n"),
+        ] {
+            assert_eq!(run_utf8(args, text.as_bytes()).1, want, "{args:?}");
+        }
+        // The C locale still counts bytes.
+        assert_eq!(run_grep_bytes(&["grep", "-c", "^..$"], "\u{fc}\n".as_bytes()).1, b"1\n");
+    }
+
+    #[test]
+    fn ignore_case_knows_other_letters() {
+        for (pattern, text) in [
+            ("\u{fc}ber", "\u{dc}BER\n"),
+            ("\u{3c3}", "\u{3c2}\n"),
+            ("s", "\u{17f}\n"),
+            ("fix", "f\u{131}x\n"),
+            // Without `i` and `s` the search may compare bytes.
+            ("gro\u{df}", "GRO\u{df}\n"),
+            ("foo", "a\u{fc}FOO\n"),
+            ("[\u{dc}]", "\u{fc}\n"),
+            ("\\(\u{fc}\\)\\1", "\u{fc}\u{dc}\n"),
+        ] {
+            assert_eq!(run_utf8(&["grep", "-i", pattern], text.as_bytes()).1, text);
+        }
+        assert_eq!(run_utf8(&["grep", "-iF", "*\u{dc}"], "*\u{fc}\n".as_bytes()).0, 0);
+        // `\u{df}` has no single uppercase letter, and the Kelvin sign is not a `k`.
+        assert_eq!(run_utf8(&["grep", "-i", "ss"], "\u{df}\n".as_bytes()).0, 1);
+        assert_eq!(run_utf8(&["grep", "-i", "k"], "\u{212a}\n".as_bytes()).0, 1);
+    }
+
+    #[test]
+    fn lines_that_are_not_utf8_are_left_out() {
+        let message = "grep: (standard input): binary file matches\n";
+        let text = b"a\n\xffa\nb\na\n";
+        let got = run_utf8(&["grep", "a"], text);
+        assert_eq!(got, (0, "a\na\n".into(), message.into()));
+        let got = run_utf8(&["grep", "-n", "-A1", "a"], text);
+        assert_eq!(got, (0, "1:a\n--\n4:a\n".into(), message.into()));
+        assert_eq!(run_utf8(&["grep", "-I", "a"], text), (0, "a\na\n".into(), String::new()));
+        assert_eq!(run_utf8(&["grep", "-c", "a"], text).1, "3\n");
+        assert_eq!(run_grep_bytes(&["grep", "a"], text).1, b"a\n\xffa\na\n");
+        // No character, so nothing that stands for one matches it.
+        for pattern in [".", "[^x]", r"\W"] {
+            assert_eq!(run_utf8(&["grep", "-a", pattern], b"\xff\n").0, 1, "{pattern}");
         }
     }
 

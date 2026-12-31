@@ -3,6 +3,7 @@ use std::ffi::OsStr;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::ffi::OsStrExt;
 
+use crate::chars::step;
 use crate::cli::{BinaryMode, Cfg, Run};
 use crate::output::{
     CtxOut, LineHead, write_count, write_filename, write_line, write_only_matches,
@@ -30,6 +31,8 @@ struct Scan<'a> {
     /// Byte offset just after the last selected line, when `-m` is set.
     /// Trailing context is printed from the buffer and is not included.
     after_selected: Option<u64>,
+    /// A line was left out because it is not text in this locale.
+    garbled: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -77,6 +80,7 @@ pub(crate) fn finish_unread(
         file_matched: false,
         line_off: 0,
         after_selected: None,
+        garbled: false,
     };
     finish_scan(&scan, out)
 }
@@ -108,6 +112,7 @@ fn search_by_line<R: Read>(
         file_matched: false,
         line_off: 0,
         after_selected: None,
+        garbled: false,
     };
     let mut ctx = make_ctx(name, show_name, cfg, run.group_open);
     let mut pulled = 0u64;
@@ -156,6 +161,7 @@ fn search_by_buffer<R: Read>(
         file_matched: false,
         line_off: 0,
         after_selected: None,
+        garbled: false,
     };
     let mut ctx = make_ctx(name, show_name, cfg, run.group_open);
     let mut read_total = 0u64;
@@ -225,6 +231,7 @@ fn make_ctx<'a>(
         pending_after: 0,
         group_open,
         last_lineno: None,
+        garbled: false,
     })
 }
 
@@ -279,6 +286,7 @@ fn on_line(
             }
         }
         ctx.observe(out.stdout, buf, lineno, start, show_selected, scan.compiled)?;
+        scan.garbled |= ctx.garbled;
         if limit.is_some_and(|n| scan.count >= n) && ctx.pending_after == 0 {
             return Ok(Step::Done);
         }
@@ -312,7 +320,7 @@ fn on_line(
     if scan.cfg.only_matching {
         // `-o -v` selects lines but prints nothing. Exit status still follows.
         if !scan.cfg.invert {
-            write_only_matches(
+            scan.garbled |= write_only_matches(
                 out.stdout,
                 scan.cfg,
                 scan.compiled,
@@ -328,6 +336,8 @@ fn on_line(
                 buf,
             )?;
         }
+    } else if is_garbled(scan.cfg, buf) {
+        scan.garbled = true;
     } else {
         write_line(
             out.stdout,
@@ -375,7 +385,16 @@ fn emit_ready_lines(
     Ok(Step::Continue)
 }
 
+/// Whether `text` must not be printed: in a UTF-8 locale a file with other
+/// bytes counts as binary, but only the lines that hold them are left out.
+pub(crate) fn is_garbled(cfg: &Cfg, text: &[u8]) -> bool {
+    cfg.utf8 && cfg.binary != BinaryMode::Text && str::from_utf8(text).is_err()
+}
+
 fn finish_scan(scan: &Scan<'_>, out: &mut SearchOut<'_>) -> io::Result<()> {
+    if scan.garbled && scan.cfg.binary == BinaryMode::Binary {
+        binary_message(out, scan.name);
+    }
     if scan.cfg.quiet {
         return Ok(());
     }
@@ -557,6 +576,8 @@ fn scan_suppressed<R: Read>(
                 binary_message(out, scan.name);
                 run.matched = true;
                 run.group_open = true;
+            } else if scan.garbled && !reported {
+                binary_message(out, scan.name);
             }
             return Ok(());
         }
@@ -593,7 +614,7 @@ pub(crate) fn match_spans(
                 out.push((start, end));
                 from = end;
             } else {
-                from = start + 1;
+                from = step(line, start, cfg.utf8);
             }
         }
         return out;
@@ -605,14 +626,14 @@ pub(crate) fn match_spans(
             break;
         };
         if start < from {
-            from += 1;
+            from = step(line, from, cfg.utf8);
             continue;
         }
         if end > start {
             out.push((start, end));
             from = end;
         } else {
-            from = start + 1;
+            from = step(line, start, cfg.utf8);
         }
     }
     out
@@ -754,7 +775,7 @@ fn tighten_word(
     mut end: usize,
 ) -> Option<(usize, usize)> {
     loop {
-        if word_bounded(line, start, end) {
+        if re.word_bounded(line, start, end) {
             return Some((start, end));
         }
         let new_end = shorter_exact(line, re, ignore_case, start, end)?;
@@ -794,7 +815,7 @@ fn next_word(
     if cfg.fixed {
         next_fixed_word(line, from, cfg)
     } else {
-        next_regex_word(line, from, cfg.ignore_case, compiled)
+        next_regex_word(line, from, cfg, compiled)
     }
 }
 
@@ -839,9 +860,10 @@ fn next_fixed_word(line: &[u8], from: usize, cfg: &Cfg) -> Option<(usize, usize)
 fn next_regex_word(
     line: &[u8],
     from: usize,
-    ignore_case: bool,
+    cfg: &Cfg,
     compiled: &[regex::Regex],
 ) -> Option<(usize, usize)> {
+    let ignore_case = cfg.ignore_case;
     let mut pos = from;
     while pos <= line.len() {
         let mut best: Option<(usize, usize)> = None;
@@ -865,7 +887,7 @@ fn next_regex_word(
             return best;
         }
         if matched_here {
-            pos += 1;
+            pos = step(line, pos, cfg.utf8);
         } else if let Some(start) = later {
             pos = start;
         } else {
