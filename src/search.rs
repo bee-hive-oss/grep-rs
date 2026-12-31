@@ -851,30 +851,10 @@ fn attached_after(arg: &str, flag: char) -> &str {
     }
 }
 
-/// `Ok(None)` means no limit: a negative value, or a magnitude that does not fit in `u64`.
+/// `Ok(None)` means no limit: a negative value.
 fn parse_max_count(raw: &str) -> Result<Option<u64>, ()> {
-    if raw.is_empty() {
-        return Err(());
-    }
-    let (neg, digits) = if let Some(rest) = raw.strip_prefix('+') {
-        (false, rest)
-    } else if let Some(rest) = raw.strip_prefix('-') {
-        (true, rest)
-    } else {
-        (false, raw)
-    };
-    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(());
-    }
-    let value = match digits.parse::<u64>() {
-        Ok(n) => n,
-        Err(_) => return Ok(None),
-    };
-    if neg && value != 0 {
-        Ok(None)
-    } else {
-        Ok(Some(value))
-    }
+    let (negative, n) = crate::cli::decimal(raw).ok_or(())?;
+    Ok((!negative || n == 0).then_some(n))
 }
 
 fn set_max_count(

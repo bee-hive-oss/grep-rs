@@ -354,9 +354,6 @@ fn parse_args(
             parse_long(&a, &mut ps, stdin, stderr)?;
         } else if !ps.options_done && raw.starts_with(b"-") && a != "-" {
             parse_short(&a, &mut ps, stdin, stderr)?;
-        } else if !ps.got_pattern {
-            push_pats(&mut ps.cfg.patterns, raw);
-            ps.got_pattern = true;
         } else {
             ps.cfg.files.push(a);
         }
@@ -385,8 +382,12 @@ fn parse_args(
     if let Some(sep) = group_sep {
         cfg.group_sep = sep;
     }
+    // Only now is it clear that no `-e` or `-f` follows the first operand.
     if !got_pattern {
-        return Err(usage(name, stderr));
+        if cfg.files.is_empty() {
+            return Err(usage(name, stderr));
+        }
+        push_pats(&mut cfg.patterns, cfg.files.remove(0).as_bytes());
     }
     if cfg.files.is_empty() {
         if cfg.recursive {
@@ -403,6 +404,7 @@ pub(crate) struct Parse<'a> {
     pub(crate) i: usize,
     pub(crate) name: &'a str,
     pub(crate) cfg: Cfg,
+    /// `-e` or `-f` was given, so every operand is a file.
     pub(crate) got_pattern: bool,
     pub(crate) options_done: bool,
     /// Explicit `-B`. `Some(0)` is set and must beat a later `-C`.
@@ -955,11 +957,27 @@ fn need_binary_files(
 
 fn context_num(name: &str, raw: &OsStr, stderr: &mut dyn Write) -> Result<u64, i32> {
     let raw = raw.to_string_lossy();
-    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
-        let _ = writeln!(stderr, "{name}: {raw}: invalid context length argument");
-        return Err(2);
+    match decimal(&raw) {
+        Some((false, n) | (true, n @ 0)) => Ok(n),
+        _ => {
+            let _ = writeln!(stderr, "{name}: {raw}: invalid context length argument");
+            Err(2)
+        }
     }
-    Ok(raw.parse::<u64>().unwrap_or(u64::MAX))
+}
+
+/// A number the way `strtoimax` reads it: white space, a sign, then digits.
+/// Returns whether it is negative, and its size, at most `u64::MAX`.
+pub(crate) fn decimal(raw: &str) -> Option<(bool, u64)> {
+    let text = raw.trim_start_matches([' ', '\t', '\n', '\x0b', '\x0c', '\r']);
+    let (negative, digits) = match text.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, text.strip_prefix('+').unwrap_or(text)),
+    };
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some((negative, digits.parse().unwrap_or(u64::MAX)))
 }
 
 pub(crate) fn usage(name: &str, stderr: &mut dyn Write) -> i32 {
@@ -1199,6 +1217,32 @@ Try 'grep --help' for more information.\n"
         assert_eq!((code, out.as_slice()), (0, version_text().as_bytes()));
         let (code, out, _) = run_grep_bytes(&["grep", "-V", "--no-such-option"], b"");
         assert_eq!((code, out.as_slice()), (2, b"".as_slice()));
+    }
+
+    #[test]
+    fn a_file_may_come_before_the_pattern_option() {
+        let path = std::env::temp_dir().join(format!("grep-rs-operand-{}", std::process::id()));
+        std::fs::write(&path, "foo\nbar\n").unwrap();
+        let file = path.to_str().unwrap();
+        for args in [["grep", file, "-e", "foo"], ["grep", "foo", file, "-s"]] {
+            assert_eq!(run_grep_bytes(&args, b"").1, b"foo\n", "{args:?}");
+        }
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(run_grep_bytes(&["grep", "-c"], b"").0, 2);
+    }
+
+    #[test]
+    fn numbers_may_have_white_space_and_a_sign() {
+        let abc = b"a\nb\nc\n";
+        for number in [" 1", "+1", "\t+01"] {
+            assert_eq!(run_grep_bytes(&["grep", "-A", number, "a"], abc).1, b"a\nb\n");
+            assert_eq!(run_grep_bytes(&["grep", "-m", number, "."], abc).1, b"a\n");
+        }
+        assert_eq!(run_grep_bytes(&["grep", "-C", "-0", "b"], abc).1, b"b\n");
+        assert_eq!(run_grep_bytes(&["grep", "-m", " -1", "."], abc).1, abc);
+        for number in ["", "+", "1 ", "- 1", "-1", "1k", "++1"] {
+            assert_eq!(run_grep_bytes(&["grep", "-A", number, "a"], abc).0, 2, "{number:?}");
+        }
     }
 
     #[test]
