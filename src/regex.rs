@@ -186,18 +186,30 @@ pub fn leftmost_longest_from(
     ignore_case: bool,
     min_start: usize,
 ) -> Option<(usize, usize)> {
-    if min_start > text.len() {
+    leftmost_longest_within(re, text, ignore_case, min_start, text.len())
+}
+
+/// Like `leftmost_longest_from`, for a match that ends at `max_end` or before.
+/// Anchors still see the whole of `text`: `$` does not match at `max_end`.
+pub fn leftmost_longest_within(
+    re: &Regex,
+    text: &[u8],
+    ignore_case: bool,
+    min_start: usize,
+    max_end: usize,
+) -> Option<(usize, usize)> {
+    if min_start > max_end {
         return None;
     }
     if let Some(lit) = &re.literal {
-        return find_lit(text, lit, ignore_case, min_start);
+        return find_lit(&text[..max_end], lit, ignore_case, min_start);
     }
-    let span = thompson(&re.loose, text, ignore_case, min_start)?;
+    let span = thompson(&re.loose, text, ignore_case, min_start, max_end)?;
     match &re.exact {
         None => Some(span),
         // No match can start before the loose one.
-        Some(prog) => (span.0..=text.len())
-            .find_map(|start| Some((start, back_longest(prog, text, ignore_case, start)?))),
+        Some(prog) => (span.0..=max_end)
+            .find_map(|start| Some((start, back_longest(prog, text, ignore_case, start, max_end)?))),
     }
 }
 
@@ -498,11 +510,14 @@ fn regex_check(src: &[u8], ext: bool) -> Result<(), &'static str> {
     let mut groups: u32 = 0;
     let mut caret_here = true;
     loop {
+        let from = i;
         if ext {
             while i < src.len() && matches!(src[i], b'*' | b'+' | b'?' | b'{') {
                 i += 1;
             }
         }
+        // `(*)`: a `)` straight after a skipped operator is an ordinary character.
+        let skipped = i > from;
         if i >= src.len() {
             return if frames.len() == 1 {
                 Ok(())
@@ -540,7 +555,7 @@ fn regex_check(src: &[u8], ext: bool) -> Result<(), &'static str> {
             caret_here = true;
             continue;
         }
-        if is_rpar_token(src, i, ext) && (!ext || frames.len() > 1) {
+        if is_rpar_token(src, i, ext) && (!ext || frames.len() > 1) && !skipped {
             if frames.len() == 1 {
                 return Err(ERPAREN);
             }
@@ -554,10 +569,9 @@ fn regex_check(src: &[u8], ext: bool) -> Result<(), &'static str> {
             }
             frames.last_mut().unwrap().completed = map;
             i += if ext { 1 } else { 2 };
+            // A `{` that opens no interval is a character, which may be repeated too.
             while dup_follows(src, i, ext) {
-                if !apply_regex_dup(src, &mut i, ext)? {
-                    break;
-                }
+                apply_regex_dup(src, &mut i, ext)?;
             }
             caret_here = false;
             continue;
@@ -566,9 +580,7 @@ fn regex_check(src: &[u8], ext: bool) -> Result<(), &'static str> {
         caret_here = false;
         if !anchor {
             while dup_follows(src, i, ext) {
-                if !apply_regex_dup(src, &mut i, ext)? {
-                    break;
-                }
+                apply_regex_dup(src, &mut i, ext)?;
             }
         }
     }
@@ -642,21 +654,21 @@ fn dup_follows(src: &[u8], i: usize, ext: bool) -> bool {
     }
 }
 
-/// `Ok(true)` consumed a real duplication. `Ok(false)` rolled an ERE `{` back
-/// to a literal and left `i` just after that brace.
-fn apply_regex_dup(src: &[u8], i: &mut usize, ext: bool) -> Result<bool, &'static str> {
+/// Consumes one duplication. An ERE `{` that opens no interval is a literal,
+/// and `i` is then left just after that brace.
+fn apply_regex_dup(src: &[u8], i: &mut usize, ext: bool) -> Result<(), &'static str> {
     if *i >= src.len() {
-        return Ok(false);
+        return Ok(());
     }
     if src[*i] == b'*' || (ext && (src[*i] == b'+' || src[*i] == b'?')) {
         *i += 1;
-        return Ok(true);
+        return Ok(());
     }
     if !ext && src[*i] == b'\\' {
         let c = src.get(*i + 1).copied();
         if c == Some(b'+') || c == Some(b'?') {
             *i += 2;
-            return Ok(true);
+            return Ok(());
         }
         if c == Some(b'{') {
             return regex_brace(src, i, false);
@@ -665,10 +677,10 @@ fn apply_regex_dup(src: &[u8], i: &mut usize, ext: bool) -> Result<bool, &'stati
     if ext && src[*i] == b'{' {
         return regex_brace(src, i, true);
     }
-    Ok(false)
+    Ok(())
 }
 
-fn regex_brace(src: &[u8], i: &mut usize, ext: bool) -> Result<bool, &'static str> {
+fn regex_brace(src: &[u8], i: &mut usize, ext: bool) -> Result<(), &'static str> {
     let after_open = *i + if ext { 1 } else { 2 };
     *i = after_open;
     let (start, stop1) = fetch_num(src, i, ext);
@@ -688,7 +700,7 @@ fn regex_brace(src: &[u8], i: &mut usize, ext: bool) -> Result<bool, &'static st
     if start == -2 || end == -2 {
         if ext {
             *i = after_open;
-            return Ok(false);
+            return Ok(());
         }
         return Err(if stop == Stop::End { EBRACE } else { BADBR });
     }
@@ -699,7 +711,7 @@ fn regex_brace(src: &[u8], i: &mut usize, ext: bool) -> Result<bool, &'static st
     if big > DUP_MAX {
         return Err(ESIZE);
     }
-    Ok(true)
+    Ok(())
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1685,20 +1697,21 @@ fn thompson(
     text: &[u8],
     ignore_case: bool,
     min_start: usize,
+    max_end: usize,
 ) -> Option<(usize, usize)> {
     let mut best: Option<(usize, usize)> = None;
     let mut seen = vec![usize::MAX; prog.ops.len()];
     let mut now: Vec<Th> = Vec::new();
     let mut next: Vec<Th> = Vec::new();
     let mut stack: Vec<u32> = Vec::new();
-    for pos in min_start..=text.len() {
+    for pos in min_start..=max_end {
         if best.is_none() {
             now.push(Th { pc: 0, start: pos });
         }
         if now.is_empty() {
             break;
         }
-        let byte = text.get(pos).copied();
+        let byte = text[..max_end].get(pos).copied();
         for th in now.drain(..) {
             if best.is_some_and(|(start, _)| th.start > start) {
                 break;
@@ -1774,7 +1787,15 @@ type Caps = [u32; 18];
 
 /// Longest match that starts at `start`: a search over every reachable
 /// `(state, position, captures)`, with its own stack instead of recursion.
-fn back_longest(prog: &Prog, text: &[u8], ignore_case: bool, start: usize) -> Option<usize> {
+fn back_longest(
+    prog: &Prog,
+    text: &[u8],
+    ignore_case: bool,
+    start: usize,
+    max_end: usize,
+) -> Option<usize> {
+    // `text` with its end is only for the anchors.
+    let readable = &text[..max_end];
     let mut best = None;
     let mut seen: HashSet<(u32, usize, Caps)> = HashSet::new();
     let mut stack = vec![(0u32, start, [u32::MAX; 18])];
@@ -1782,7 +1803,7 @@ fn back_longest(prog: &Prog, text: &[u8], ignore_case: bool, start: usize) -> Op
         let step = match prog.ops[pc as usize] {
             Op::Match => {
                 best = best.max(Some(pos));
-                if pos == text.len() {
+                if pos == max_end {
                     break;
                 }
                 None
@@ -1808,20 +1829,21 @@ fn back_longest(prog: &Prog, text: &[u8], ignore_case: bool, start: usize) -> Op
             Op::BackRef(n) => {
                 let slot = (n as usize - 1) * 2;
                 // An unset or reopened group has no text to compare with.
-                text.get(caps[slot] as usize..caps[slot + 1] as usize)
+                readable
+                    .get(caps[slot] as usize..caps[slot + 1] as usize)
                     .filter(|cap| {
-                        text[pos..]
+                        readable[pos..]
                             .get(..cap.len())
                             .is_some_and(|here| eq_cap(cap, here, ignore_case))
                     })
                     .map(<[u8]>::len)
             }
-            Op::Byte(b) => text
+            Op::Byte(b) => readable
                 .get(pos)
                 .is_some_and(|&c| byte_eq(c, b, ignore_case))
                 .then_some(1),
-            Op::Any => (pos < text.len()).then_some(1),
-            Op::Class(idx) => text
+            Op::Any => (pos < max_end).then_some(1),
+            Op::Class(idx) => readable
                 .get(pos)
                 .is_some_and(|&c| class_hit(&prog.classes[idx as usize], c, ignore_case))
                 .then_some(1),
@@ -1875,6 +1897,11 @@ mod tests {
         assert_eq!(err("\\", false), EESCAPE);
         assert_eq!(err("\\(a\\)\\2", false), ESUBREG);
         assert_eq!(err("(", true), EPAREN);
+        assert_eq!(err("(+)", true), EPAREN);
+        assert_eq!(err("(a|*)", true), EPAREN);
+        // Here the `+` repeats a literal `{`.
+        assert!(hit("(b {+)", true, "b {{"));
+        assert!(hit("((b){+)", true, "b{"));
         assert_eq!(err("a{2,1}", true), BADBR);
         assert_eq!(err("\\", true), EESCAPE);
     }
@@ -2020,6 +2047,20 @@ mod tests {
         assert_eq!(span(r"(a)(b)?\1", true, false, "abab"), Some((0, 3)));
         assert_eq!(span(r"(a*)*\1b", true, false, "aaab"), Some((0, 4)));
         assert_eq!(span(r"(.).*\1", true, true, "xAba"), Some((1, 4)));
+    }
+
+    #[test]
+    fn a_limited_match_keeps_the_real_anchors() {
+        let within = |pat: &str, text: &str, max_end| {
+            let re = compile(pat.as_bytes(), true).unwrap();
+            leftmost_longest_within(&re, text.as_bytes(), false, 0, max_end)
+        };
+        assert_eq!(within("aa$|aab", "aabc", 3), Some((0, 3)));
+        assert_eq!(within("aa$|aab", "aabc", 2), None);
+        assert_eq!(within(r"a+\>|a", "aab", 2), Some((0, 1)));
+        assert_eq!(within("ab", "ab", 1), None);
+        assert_eq!(within(r"(a)\1*", "aaaa", 3), Some((0, 3)));
+        assert_eq!(within(r"(a)\1$", "aaa", 2), None);
     }
 
     #[test]

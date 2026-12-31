@@ -351,8 +351,11 @@ fn finish_scan(scan: &Scan<'_>, out: &mut SearchOut<'_>) -> io::Result<()> {
     if scan.cfg.quiet {
         return Ok(());
     }
-    if scan.cfg.files_without_match && !scan.file_matched {
-        write_filename(out.stdout, scan.name, scan.cfg.null_names)?;
+    // `-L` overrides `-c`, whether or not this file is listed.
+    if scan.cfg.files_without_match {
+        if !scan.file_matched {
+            write_filename(out.stdout, scan.name, scan.cfg.null_names)?;
+        }
         return Ok(());
     }
     if scan.cfg.files_with_matches {
@@ -679,7 +682,7 @@ fn word_bounded(line: &[u8], start: usize, end: usize) -> bool {
 }
 
 /// Longest match that starts at `start` and ends strictly before `prev_end`.
-/// Empty hits do not count: GNU only shortens to a non-empty match.
+/// It may be empty: `-w ' *'` selects ` a` through the empty match at column 0.
 fn shorter_exact(
     line: &[u8],
     re: &regex::Regex,
@@ -690,12 +693,8 @@ fn shorter_exact(
     if prev_end == 0 || start >= prev_end {
         return None;
     }
-    let limit = prev_end - 1;
-    let (s, end) = regex::leftmost_longest_from(re, &line[..limit], ignore_case, start)?;
-    if s != start || end <= start {
-        return None;
-    }
-    Some(end)
+    let (s, end) = regex::leftmost_longest_within(re, line, ignore_case, start, prev_end - 1)?;
+    (s == start).then_some(end)
 }
 
 /// Longest word-bounded match that starts at `start`, beginning from the
@@ -1113,6 +1112,40 @@ Try 'grep --help' for more information.\n"
         assert_eq!(drip(&["grep", "-c", "b"], b"ab\nb\0b\0\n"), hit(0, b"3\n", false));
         assert_eq!(drip(&["grep", "^b$"], b"a\0xx\0b\0"), hit(0, b"", true));
         assert_eq!(drip(&["grep", "axx"], b"a\0xx\n"), hit(1, b"", false));
+    }
+
+    #[test]
+    fn word_match_may_shorten_to_empty() {
+        let (code, out, _) = run(&["grep", "-w", " *"], b" a\nb\n");
+        assert_eq!((code, out.as_slice()), (0, b" a\n".as_slice()));
+        let (code, out, _) = run(&["grep", "-w", "[^b]*"], b".b\nab\n");
+        assert_eq!((code, out.as_slice()), (0, b".b\n".as_slice()));
+        // The end of the shorter match is not the end of the line.
+        for (pattern, line) in [("aa-|aa$|aa-b", "aa-bc\n"), (",|$", "a ,b\n"), ("( |$)+", " x\n")] {
+            assert_eq!(run(&["grep", "-wE", pattern], line.as_bytes()).0, 1, "{pattern}");
+        }
+        let (code, out, _) = run(&["grep", "-ow", " *"], b" a\n");
+        assert_eq!((code, out.as_slice()), (0, b"".as_slice()));
+    }
+
+    #[test]
+    fn files_without_match_overrides_count() {
+        for args in [["grep", "-L", "-c", "a"], ["grep", "-c", "-L", "a"]] {
+            let (code, out, _) = run(&args, LINES);
+            assert_eq!((code, out.as_slice()), (0, b"".as_slice()));
+        }
+        let (code, out, _) = run(&["grep", "-cL", "z"], LINES);
+        assert_eq!((code, out.as_slice()), (1, b"(standard input)\n".as_slice()));
+    }
+
+    #[test]
+    fn inverted_only_matching_prints_matches_of_context_lines() {
+        // The selected lines have no match, their neighbours do.
+        let (code, out, _) = run(&["grep", "-nb", "-v", "-o", "-C1", "a"], LINES);
+        assert_eq!(code, 0);
+        assert_eq!(out, b"1-0-a\n3-4-a\n5-8-a\n");
+        let (code, out, _) = run(&["grep", "-v", "-o", "a"], LINES);
+        assert_eq!((code, out.as_slice()), (0, b"".as_slice()));
     }
 
     #[test]

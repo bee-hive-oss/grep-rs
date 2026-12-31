@@ -203,7 +203,6 @@ pub(crate) fn write_only_matches(
             stdout,
             &LineHead {
                 byte_off: cfg.byte_offset.then_some(off),
-                selected: true,
                 ..*head
             },
             &buf[s..e],
@@ -291,7 +290,8 @@ impl CtxOut<'_> {
         self.emitted = true;
         self.last_lineno = lineno;
         if self.cfg.only_matching {
-            if selected && !self.cfg.invert {
+            // With `-v` the context lines are the ones that hold matches.
+            if selected != self.cfg.invert {
                 write_only_matches(
                     stdout,
                     self.cfg,
@@ -301,7 +301,7 @@ impl CtxOut<'_> {
                         show_name: self.show_name,
                         lineno: self.cfg.line_number.then_some(lineno),
                         byte_off: None,
-                        selected: true,
+                        selected,
                         null_names: self.cfg.null_names,
                     },
                     start,
