@@ -162,13 +162,17 @@ pub(crate) fn drive(
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> i32 {
-    if args.iter().any(|a| a == "--help") {
-        let _ = stdout.write_all(help_text().as_bytes());
-        return 0;
-    }
-    if args.iter().any(|a| a == "--version" || a == "-V") {
-        let _ = stdout.write_all(version_text().as_bytes());
-        return 0;
+    match scan_help_version(args, stderr) {
+        Ok(Some(EarlyExit::Help)) => {
+            let _ = stdout.write_all(help_text().as_bytes());
+            return 0;
+        }
+        Ok(Some(EarlyExit::Version)) => {
+            let _ = stdout.write_all(version_text().as_bytes());
+            return 0;
+        }
+        Ok(None) => {}
+        Err(code) => return code,
     }
     let name = program_name(args);
     let cfg = match parse_args(args, &name, stdin, stderr) {
@@ -201,19 +205,42 @@ pub(crate) fn drive(
         stderr,
         run: &mut run,
     };
-    for file in &files {
-        if job.cfg.quiet && job.run.matched {
-            break;
+    // `-m0`, an empty pattern list, and `-v ''` are decided without opening
+    // operands. `-L` still names each operand. `-q` exits 0 when a line was
+    // selected, even if another operand failed.
+    if !skip_operands(&cfg) {
+        for file in &files {
+            if job.cfg.quiet && job.run.matched {
+                break;
+            }
+            visit(&mut job, Path::new(file), true, show_operands);
         }
-        visit(&mut job, Path::new(file), true, show_operands);
     }
-    if run.had_error {
+    if cfg.quiet && run.matched {
+        0
+    } else if run.had_error {
         2
     } else if run.matched {
         0
     } else {
         1
     }
+}
+
+fn skip_operands(cfg: &Cfg) -> bool {
+    if cfg.files_without_match {
+        return false;
+    }
+    if cfg.max_count == Some(0) {
+        return true;
+    }
+    if cfg.patterns.is_empty() {
+        return true;
+    }
+    cfg.invert
+        && !cfg.whole_line
+        && !cfg.whole_word
+        && cfg.patterns.iter().all(|pat| pat.text.is_empty())
 }
 
 fn parse_args(
@@ -271,6 +298,7 @@ fn parse_args(
         ctx_after: None,
         ctx_default: None,
         group_sep: None,
+        matcher: None,
     };
     while ps.i < ps.args.len() {
         let a = ps.args[ps.i].clone();
@@ -336,6 +364,260 @@ pub(crate) struct Parse<'a> {
     pub(crate) ctx_default: Option<u64>,
     /// `Some(None)` is `--no-group-separator`. `Some(Some(bytes))` is a custom separator.
     pub(crate) group_sep: Option<Option<Vec<u8>>>,
+    matcher: Option<Matcher>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ArgKind {
+    None,
+    Required,
+    Optional,
+}
+
+/// GNU matcher index. Same name twice is fine. A different index conflicts,
+/// even when both would compile with the same engine (`awk` versus `egrep`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Matcher {
+    Grep,
+    Egrep,
+    Fgrep,
+    Awk,
+    Gawk,
+    PosixAwk,
+}
+
+struct LongOpt {
+    name: &'static str,
+    kind: ArgKind,
+    /// Same id means one option. A prefix is ambiguous only when two matches differ.
+    id: u8,
+    /// Wave-0 stub. Reject the text the user wrote, including an attached value.
+    stub: bool,
+}
+
+// GNU's long option table order. Ambiguous prefixes are listed in this order.
+const LONG_OPTS: &[LongOpt] = &[
+    LongOpt { name: "basic-regexp", kind: ArgKind::None, id: 0, stub: false },
+    LongOpt { name: "extended-regexp", kind: ArgKind::None, id: 1, stub: false },
+    LongOpt { name: "fixed-regexp", kind: ArgKind::None, id: 2, stub: false },
+    LongOpt { name: "fixed-strings", kind: ArgKind::None, id: 2, stub: false },
+    LongOpt { name: "perl-regexp", kind: ArgKind::None, id: 3, stub: false },
+    LongOpt { name: "after-context", kind: ArgKind::Required, id: 4, stub: false },
+    LongOpt { name: "before-context", kind: ArgKind::Required, id: 5, stub: false },
+    LongOpt { name: "binary-files", kind: ArgKind::Required, id: 6, stub: false },
+    LongOpt { name: "byte-offset", kind: ArgKind::None, id: 7, stub: false },
+    LongOpt { name: "context", kind: ArgKind::Required, id: 8, stub: false },
+    LongOpt { name: "color", kind: ArgKind::Optional, id: 9, stub: true },
+    LongOpt { name: "colour", kind: ArgKind::Optional, id: 9, stub: true },
+    LongOpt { name: "count", kind: ArgKind::None, id: 10, stub: false },
+    LongOpt { name: "devices", kind: ArgKind::Required, id: 11, stub: false },
+    LongOpt { name: "directories", kind: ArgKind::Required, id: 12, stub: false },
+    LongOpt { name: "exclude", kind: ArgKind::Required, id: 13, stub: false },
+    LongOpt { name: "exclude-from", kind: ArgKind::Required, id: 14, stub: false },
+    LongOpt { name: "exclude-dir", kind: ArgKind::Required, id: 15, stub: true },
+    LongOpt { name: "file", kind: ArgKind::Required, id: 16, stub: false },
+    LongOpt { name: "files-with-matches", kind: ArgKind::None, id: 17, stub: false },
+    LongOpt { name: "files-without-match", kind: ArgKind::None, id: 18, stub: false },
+    LongOpt { name: "group-separator", kind: ArgKind::Required, id: 19, stub: false },
+    LongOpt { name: "help", kind: ArgKind::None, id: 20, stub: false },
+    LongOpt { name: "include", kind: ArgKind::Required, id: 21, stub: true },
+    LongOpt { name: "ignore-case", kind: ArgKind::None, id: 22, stub: false },
+    LongOpt { name: "no-ignore-case", kind: ArgKind::None, id: 23, stub: false },
+    LongOpt { name: "initial-tab", kind: ArgKind::None, id: 24, stub: false },
+    LongOpt { name: "label", kind: ArgKind::Required, id: 25, stub: true },
+    LongOpt { name: "line-buffered", kind: ArgKind::None, id: 26, stub: true },
+    LongOpt { name: "line-number", kind: ArgKind::None, id: 27, stub: false },
+    LongOpt { name: "line-regexp", kind: ArgKind::None, id: 28, stub: false },
+    LongOpt { name: "max-count", kind: ArgKind::Required, id: 29, stub: false },
+    LongOpt { name: "no-filename", kind: ArgKind::None, id: 30, stub: false },
+    LongOpt { name: "no-group-separator", kind: ArgKind::None, id: 31, stub: false },
+    LongOpt { name: "no-messages", kind: ArgKind::None, id: 32, stub: false },
+    LongOpt { name: "null", kind: ArgKind::None, id: 33, stub: false },
+    LongOpt { name: "null-data", kind: ArgKind::None, id: 34, stub: true },
+    LongOpt { name: "only-matching", kind: ArgKind::None, id: 35, stub: false },
+    LongOpt { name: "quiet", kind: ArgKind::None, id: 36, stub: false },
+    LongOpt { name: "recursive", kind: ArgKind::None, id: 37, stub: false },
+    LongOpt { name: "dereference-recursive", kind: ArgKind::None, id: 38, stub: false },
+    LongOpt { name: "regexp", kind: ArgKind::Required, id: 39, stub: false },
+    LongOpt { name: "invert-match", kind: ArgKind::None, id: 40, stub: false },
+    LongOpt { name: "silent", kind: ArgKind::None, id: 36, stub: false },
+    LongOpt { name: "text", kind: ArgKind::None, id: 41, stub: false },
+    LongOpt { name: "binary", kind: ArgKind::None, id: 42, stub: false },
+    LongOpt { name: "version", kind: ArgKind::None, id: 43, stub: false },
+    LongOpt { name: "with-filename", kind: ArgKind::None, id: 44, stub: false },
+    LongOpt { name: "word-regexp", kind: ArgKind::None, id: 45, stub: false },
+];
+
+enum LongHit<'a> {
+    One(&'a LongOpt),
+    Ambiguous(Vec<&'a LongOpt>),
+    Unknown,
+}
+
+fn resolve_long(body: &str) -> LongHit<'static> {
+    if body.is_empty() {
+        return LongHit::Unknown;
+    }
+    for opt in LONG_OPTS {
+        if opt.name == body {
+            return LongHit::One(opt);
+        }
+    }
+    let mut hits: Vec<&LongOpt> = Vec::new();
+    for opt in LONG_OPTS {
+        if opt.name.starts_with(body) {
+            hits.push(opt);
+        }
+    }
+    let Some(first) = hits.first().copied() else {
+        return LongHit::Unknown;
+    };
+    let mut listed = vec![first];
+    for opt in hits.into_iter().skip(1) {
+        if opt.id != first.id {
+            listed.push(opt);
+        }
+    }
+    if listed.len() == 1 {
+        LongHit::One(first)
+    } else {
+        LongHit::Ambiguous(listed)
+    }
+}
+
+enum EarlyExit {
+    Help,
+    Version,
+}
+
+/// `--help` and `--version` are recognized anywhere before `--`, including a
+/// unique prefix. An attached value is an error. Help wins over version.
+fn scan_help_version(args: &[String], stderr: &mut dyn Write) -> Result<Option<EarlyExit>, i32> {
+    let name = program_name(args);
+    let mut version = false;
+    let mut version_value = false;
+    for arg in args.iter().skip(1) {
+        if arg == "--" {
+            break;
+        }
+        if arg == "-V" {
+            version = true;
+            continue;
+        }
+        let Some(rest) = arg.strip_prefix("--") else {
+            continue;
+        };
+        let (body, inline) = match rest.split_once('=') {
+            Some((body, val)) => (body, Some(val)),
+            None => (rest, None),
+        };
+        let LongHit::One(opt) = resolve_long(body) else {
+            continue;
+        };
+        if opt.name == "help" {
+            if inline.is_some() {
+                return Err(denies_argument(&name, opt.name, stderr));
+            }
+            return Ok(Some(EarlyExit::Help));
+        }
+        if opt.name == "version" {
+            if inline.is_some() {
+                version_value = true;
+            } else {
+                version = true;
+            }
+        }
+    }
+    if version_value {
+        return Err(denies_argument(&name, "version", stderr));
+    }
+    if version {
+        return Ok(Some(EarlyExit::Version));
+    }
+    Ok(None)
+}
+
+fn ambiguous_opt(name: &str, written: &str, opts: &[&LongOpt], stderr: &mut dyn Write) -> i32 {
+    let mut list = String::new();
+    for (i, opt) in opts.iter().enumerate() {
+        if i > 0 {
+            list.push(' ');
+        }
+        list.push_str("'--");
+        list.push_str(opt.name);
+        list.push('\'');
+    }
+    let _ = writeln!(
+        stderr,
+        "{name}: option '{written}' is ambiguous; possibilities: {list}"
+    );
+    usage(name, stderr)
+}
+
+fn unknown_long(name: &str, opt: &str, stderr: &mut dyn Write) -> i32 {
+    let _ = writeln!(stderr, "{name}: unrecognized option '{opt}'");
+    usage(name, stderr)
+}
+
+fn denies_argument(name: &str, canonical: &str, stderr: &mut dyn Write) -> i32 {
+    let _ = writeln!(
+        stderr,
+        "{name}: option '--{canonical}' doesn't allow an argument"
+    );
+    usage(name, stderr)
+}
+
+fn perl_unsupported(name: &str, stderr: &mut dyn Write) -> i32 {
+    let _ = writeln!(
+        stderr,
+        "{name}: Perl matching not supported in a --disable-perl-regexp build"
+    );
+    2
+}
+
+fn set_matcher(ps: &mut Parse<'_>, kind: Matcher, stderr: &mut dyn Write) -> Result<(), i32> {
+    if let Some(prev) = ps.matcher
+        && prev != kind
+    {
+        let name = ps.name;
+        let _ = writeln!(stderr, "{name}: conflicting matchers specified");
+        return Err(2);
+    }
+    ps.matcher = Some(kind);
+    match kind {
+        // `fgrep` is fixed strings. `awk`, `gawk`, and `posixawk` use `|` as
+        // alternation; this engine's extended syntax is the closest match.
+        Matcher::Grep => {
+            ps.cfg.extended = false;
+            ps.cfg.fixed = false;
+        }
+        Matcher::Egrep | Matcher::Awk | Matcher::Gawk | Matcher::PosixAwk => {
+            ps.cfg.extended = true;
+            ps.cfg.fixed = false;
+        }
+        Matcher::Fgrep => {
+            ps.cfg.fixed = true;
+            ps.cfg.extended = false;
+        }
+    }
+    Ok(())
+}
+
+fn apply_matcher_name(ps: &mut Parse<'_>, raw: &str, stderr: &mut dyn Write) -> Result<(), i32> {
+    let kind = match raw {
+        "grep" => Matcher::Grep,
+        "egrep" => Matcher::Egrep,
+        "fgrep" => Matcher::Fgrep,
+        "awk" => Matcher::Awk,
+        "gawk" => Matcher::Gawk,
+        "posixawk" => Matcher::PosixAwk,
+        _ => {
+            let name = ps.name;
+            let _ = writeln!(stderr, "{name}: invalid matcher {raw}");
+            return Err(2);
+        }
+    };
+    set_matcher(ps, kind, stderr)
 }
 
 fn parse_long(
@@ -344,106 +626,99 @@ fn parse_long(
     stdin: &mut dyn Read,
     stderr: &mut dyn Write,
 ) -> Result<(), i32> {
-    let (opt, inline) = match a.split_once('=') {
-        Some((opt, val)) => (opt, Some(val.to_string())),
-        None => (a, None),
+    let rest = a.strip_prefix("--").unwrap_or(a);
+    let (body, inline) = match rest.split_once('=') {
+        Some((name, val)) => (name, Some(val.to_string())),
+        None => (rest, None),
     };
-    match opt {
-        "--exclude-from" => {
+    let opt = match resolve_long(body) {
+        LongHit::Unknown => return Err(unknown_long(ps.name, a, stderr)),
+        LongHit::Ambiguous(opts) => {
+            return Err(ambiguous_opt(ps.name, &format!("--{body}"), &opts, stderr));
+        }
+        LongHit::One(opt) => opt,
+    };
+    if inline.is_some() && opt.kind == ArgKind::None && !opt.stub {
+        return Err(denies_argument(ps.name, opt.name, stderr));
+    }
+    match opt.name {
+        "exclude-from" => {
             let path = need_val(inline, ps, "exclude-from", stderr)?;
             let lines = read_list_once(&path, ps.name, stdin, stderr, ps.cfg.no_messages)?;
             ps.cfg.excludes.extend(lines);
         }
-        "--exclude" => {
+        "exclude" => {
             let pat = need_val(inline, ps, "exclude", stderr)?;
             push_patterns(&mut ps.cfg.excludes, &pat);
         }
-        "--regexp" => {
+        "regexp" => {
             let pat = need_val(inline, ps, "regexp", stderr)?;
             push_pats(&mut ps.cfg.patterns, &pat);
             ps.got_pattern = true;
         }
-        "--file" => {
+        "file" => {
             let path = need_val(inline, ps, "file", stderr)?;
             let lines = read_list_once(&path, ps.name, stdin, stderr, ps.cfg.no_messages)?;
             push_file_pats(&mut ps.cfg.patterns, &path, lines);
             ps.got_pattern = true;
         }
-        "--fixed-strings" => {
-            ps.cfg.fixed = true;
-            ps.cfg.extended = false;
-        }
-        "--extended-regexp" => {
-            ps.cfg.extended = true;
-            ps.cfg.fixed = false;
-        }
-        "--basic-regexp" => {
-            ps.cfg.extended = false;
-            ps.cfg.fixed = false;
-        }
-        "--ignore-case" => ps.cfg.ignore_case = true,
-        "--no-ignore-case" => ps.cfg.ignore_case = false,
-        "--invert-match" => ps.cfg.invert = true,
-        "--count" => ps.cfg.count = true,
-        "--line-number" => ps.cfg.line_number = true,
-        "--only-matching" => ps.cfg.only_matching = true,
-        "--byte-offset" => ps.cfg.byte_offset = true,
-        "--after-context" => {
+        "fixed-strings" | "fixed-regexp" => set_matcher(ps, Matcher::Fgrep, stderr)?,
+        "extended-regexp" => set_matcher(ps, Matcher::Egrep, stderr)?,
+        "basic-regexp" => set_matcher(ps, Matcher::Grep, stderr)?,
+        "perl-regexp" => return Err(perl_unsupported(ps.name, stderr)),
+        "ignore-case" => ps.cfg.ignore_case = true,
+        "no-ignore-case" => ps.cfg.ignore_case = false,
+        "invert-match" => ps.cfg.invert = true,
+        "count" => ps.cfg.count = true,
+        "line-number" => ps.cfg.line_number = true,
+        "only-matching" => ps.cfg.only_matching = true,
+        "byte-offset" => ps.cfg.byte_offset = true,
+        "after-context" => {
             let v = need_val(inline, ps, "after-context", stderr)?;
             ps.ctx_after = Some(context_num(ps.name, &v, stderr)?);
         }
-        "--before-context" => {
+        "before-context" => {
             let v = need_val(inline, ps, "before-context", stderr)?;
             ps.ctx_before = Some(context_num(ps.name, &v, stderr)?);
         }
-        "--context" => {
+        "context" => {
             let v = need_val(inline, ps, "context", stderr)?;
             ps.ctx_default = Some(context_num(ps.name, &v, stderr)?);
         }
-        "--group-separator" => {
+        "group-separator" => {
             let v = need_val(inline, ps, "group-separator", stderr)?;
             ps.group_sep = Some(Some(v.into_bytes()));
         }
-        "--no-group-separator" => ps.group_sep = Some(None),
-        "--word-regexp" => ps.cfg.whole_word = true,
-        "--line-regexp" => ps.cfg.whole_line = true,
-        "--with-filename" => ps.cfg.filename = Some(true),
-        "--no-filename" => ps.cfg.filename = Some(false),
-        "--recursive" => {
+        "no-group-separator" => ps.group_sep = Some(None),
+        "word-regexp" => ps.cfg.whole_word = true,
+        "line-regexp" => ps.cfg.whole_line = true,
+        "with-filename" => ps.cfg.filename = Some(true),
+        "no-filename" => ps.cfg.filename = Some(false),
+        "recursive" => {
             ps.cfg.recursive = true;
             // Unread until `-d` lands. Recording Recurse lets the later flag win.
             ps.cfg.directories = DirAction::Recurse;
         }
-        "--dereference-recursive" => {
+        "dereference-recursive" => {
             ps.cfg.recursive = true;
             ps.cfg.follow = true;
             ps.cfg.directories = DirAction::Recurse;
         }
-        "--quiet" | "--silent" => ps.cfg.quiet = true,
-        "--no-messages" => ps.cfg.no_messages = true,
-        "--files-with-matches" => {
+        "quiet" | "silent" => ps.cfg.quiet = true,
+        "no-messages" => ps.cfg.no_messages = true,
+        "files-with-matches" => {
             ps.cfg.files_with_matches = true;
             ps.cfg.files_without_match = false;
         }
-        "--files-without-match" => {
+        "files-without-match" => {
             ps.cfg.files_without_match = true;
             ps.cfg.files_with_matches = false;
         }
-        "--null" => ps.cfg.null_names = true,
-        "--text" => ps.cfg.binary = BinaryMode::Text,
-        // Exact match only, so `--binary-files` and `--binar` stay on their own paths.
-        "--binary" => {
-            if inline.is_some() {
-                let name = ps.name;
-                let _ = writeln!(
-                    stderr,
-                    "{name}: option '--binary' doesn't allow an argument"
-                );
-                let _ = usage(ps.name, stderr);
-                return Err(2);
-            }
-        }
-        "--binary-files" => {
+        "null" => ps.cfg.null_names = true,
+        "text" => ps.cfg.binary = BinaryMode::Text,
+        // An attached value is rejected before this arm. `--binar` is ambiguous.
+        "binary" => {}
+        "binary-files" => {
             let v = need_binary_files(inline, ps, stderr)?;
             ps.cfg.binary = match v.as_str() {
                 "binary" => BinaryMode::Binary,
@@ -456,38 +731,38 @@ fn parse_long(
                 }
             };
         }
-        "--max-count" => {
+        "max-count" => {
             crate::search::parse_max_count_long(ps, a, inline.as_deref(), stderr)?;
         }
-        "--initial-tab" => {
+        "initial-tab" => {
             crate::output::parse_initial_tab_long(ps, a, inline.as_deref(), stderr)?;
         }
-        "--directories" => {
+        "directories" => {
             crate::files::parse_directories_long(ps, a, inline.as_deref(), stderr)?;
         }
-        "--devices" => {
+        "devices" => {
             crate::files::parse_devices_long(ps, a, inline.as_deref(), stderr)?;
         }
-        // Exact names only. A prefix such as `--null-d` or `--lab=L` stays unrecognized.
-        "--null-data" => {
+        // Stubs still reject the text the user wrote, including a unique prefix.
+        "null-data" => {
             crate::search::parse_null_data_long(ps, a, inline.as_deref(), stderr)?;
         }
-        "--label" => {
+        "label" => {
             crate::output::parse_label_long(ps, a, inline.as_deref(), stderr)?;
         }
-        "--line-buffered" => {
+        "line-buffered" => {
             crate::output::parse_line_buffered_long(ps, a, inline.as_deref(), stderr)?;
         }
-        "--color" | "--colour" => {
+        "color" | "colour" => {
             crate::output::parse_color_long(ps, a, inline.as_deref(), stderr)?;
         }
-        "--include" => {
+        "include" => {
             crate::files::parse_include_long(ps, a, inline.as_deref(), stderr)?;
         }
-        "--exclude-dir" => {
+        "exclude-dir" => {
             crate::files::parse_exclude_dir_long(ps, a, inline.as_deref(), stderr)?;
         }
-        _ => return Err(bad_opt(ps.name, a, stderr)),
+        _ => return Err(unknown_long(ps.name, a, stderr)),
     }
     Ok(())
 }
@@ -502,17 +777,14 @@ fn parse_short(
     let mut k = 0;
     while k < chars.len() {
         match chars[k] {
-            'E' => {
-                ps.cfg.extended = true;
-                ps.cfg.fixed = false;
-            }
-            'F' => {
-                ps.cfg.fixed = true;
-                ps.cfg.extended = false;
-            }
-            'G' => {
-                ps.cfg.extended = false;
-                ps.cfg.fixed = false;
+            'E' => set_matcher(ps, Matcher::Egrep, stderr)?,
+            'F' => set_matcher(ps, Matcher::Fgrep, stderr)?,
+            'G' => set_matcher(ps, Matcher::Grep, stderr)?,
+            'P' => return Err(perl_unsupported(ps.name, stderr)),
+            'X' => {
+                let raw = short_val(&chars, k, ps, "X", stderr)?;
+                apply_matcher_name(ps, &raw, stderr)?;
+                break;
             }
             'i' => ps.cfg.ignore_case = true,
             'v' => ps.cfg.invert = true,
@@ -544,8 +816,10 @@ fn parse_short(
                 ps.cfg.files_with_matches = false;
             }
             'Z' => ps.cfg.null_names = true,
+            // Success must keep scanning the cluster (`-za` is `-z -a`).
+            // The stub still returns an error until `-z` is implemented.
             'z' => {
-                return crate::search::parse_null_data_short(ps, a, None, stderr);
+                crate::search::parse_null_data_short(ps, a, None, stderr)?;
             }
             'a' => ps.cfg.binary = BinaryMode::Text,
             // `-U` is a no-op on Unix. It does not strip CR, and the cluster continues.
@@ -605,9 +879,8 @@ fn parse_short(
                 crate::files::parse_devices_short(ps, a, None, stderr)?;
                 break;
             }
-            other => {
-                return Err(bad_opt(ps.name, &format!("-{other}"), stderr));
-            }
+            // This build's unknown short option is the usage lines only.
+            _ => return Err(usage(ps.name, stderr)),
         }
         k += 1;
     }
@@ -693,8 +966,6 @@ pub(crate) fn bad_opt(name: &str, opt: &str, stderr: &mut dyn Write) -> i32 {
     2
 }
 
-/// Split a pattern or exclude string on newlines. A trailing newline does not
-/// add an extra empty field. An empty string is one empty field.
 fn push_pats(dst: &mut Vec<Pat>, raw: &str) {
     let mut texts = Vec::new();
     push_patterns(&mut texts, raw);
@@ -735,7 +1006,13 @@ fn compile_patterns(
         }
     }
     if !errors.is_empty() {
+        // A second `-f` file that repeats a bad pattern is not reported again.
+        let mut reported: Vec<&str> = Vec::new();
         for (pat, err) in &errors {
+            if reported.contains(&pat.text.as_str()) {
+                continue;
+            }
+            reported.push(pat.text.as_str());
             for w in &err.warnings {
                 let _ = writeln!(stderr, "{name}: warning: {}", w.message());
             }
@@ -755,21 +1032,24 @@ fn compile_patterns(
     Ok(compiled)
 }
 
+/// A newline separates patterns. Text that ends in a newline gains one empty
+/// pattern. A lone newline is one empty pattern and matches every line.
 fn push_patterns(dst: &mut Vec<String>, raw: &str) {
     if raw.is_empty() {
         dst.push(String::new());
         return;
     }
-    let mut s = raw;
-    if let Some(stripped) = s.strip_suffix('\n') {
-        s = stripped;
+    let mut start = 0;
+    for (i, b) in raw.bytes().enumerate() {
+        if b == b'\n' {
+            dst.push(raw[start..i].to_string());
+            start = i + 1;
+        }
     }
-    if s.is_empty() {
+    if start < raw.len() {
+        dst.push(raw[start..].to_string());
+    } else if raw.len() > 1 {
         dst.push(String::new());
-        return;
-    }
-    for part in s.split('\n') {
-        dst.push(part.to_string());
     }
 }
 
@@ -878,10 +1158,326 @@ Try 'grep --help' for more information.\n"
         let (code, out, err) = run_grep_bytes(&["grep", "-U"], b"");
         assert_eq!(code, 2);
         assert!(out.is_empty());
+        assert_eq!(err, usage_bytes());
+    }
+
+    fn usage_bytes() -> &'static [u8] {
+        b"Usage: grep [OPTION]... PATTERNS [FILE]...\n\
+Try 'grep --help' for more information.\n"
+    }
+
+    fn err_text(err: &[u8]) -> String {
+        String::from_utf8_lossy(err).into_owned()
+    }
+
+    #[test]
+    fn long_option_unique_prefix_is_accepted() {
+        let (code, out, err) = run_grep_bytes(&["grep", "--coun", "a"], b"a\nb\na\n");
+        assert_eq!(code, 0, "{}", err_text(&err));
+        assert!(err.is_empty(), "{}", err_text(&err));
+        assert_eq!(out, b"2\n");
+
+        let (code, out, err) = run_grep_bytes(&["grep", "-i", "--no-i", "foo"], b"FOO\nfoo\n");
+        assert_eq!(code, 0, "{}", err_text(&err));
+        assert_eq!(out, b"foo\n");
+
+        let (code, out, err) =
+            run_grep_bytes(&["grep", "--group=XYZ", "-A1", "a"], b"a\nb\nc\na\n");
+        assert_eq!(code, 0, "{}", err_text(&err));
+        assert_eq!(out, b"a\nb\nXYZ\na\n");
+
+        let (code, out, err) = run_grep_bytes(&["grep", "--no-gr", "-A1", "a"], b"a\nb\nc\na\n");
+        assert_eq!(code, 0, "{}", err_text(&err));
+        assert_eq!(out, b"a\nb\na\n");
+
+        let (code, out, err) = run_grep_bytes(&["grep", "--ver"], b"");
+        assert_eq!(code, 0);
+        assert!(err.is_empty());
+        assert_eq!(out, version_text().as_bytes());
+
+        let (code, out, err) = run_grep_bytes(&["grep", "a", "--ver"], b"a\n");
+        assert_eq!(code, 0);
+        assert!(err.is_empty(), "{}", err_text(&err));
+        assert_eq!(out, version_text().as_bytes());
+
+        let (code, out, err) = run_grep_bytes(&["grep", "--fixed", "a.b"], b"a.b\naxb\n");
+        assert_eq!(code, 0, "{}", err_text(&err));
+        assert_eq!(out, b"a.b\n");
+    }
+
+    #[test]
+    fn long_option_ambiguous_prefix_lists_possibilities() {
+        let cases = [
+            (
+                "--co",
+                "grep: option '--co' is ambiguous; possibilities: '--context' '--color' '--colour' '--count'\n",
+            ),
+            (
+                "--f",
+                "grep: option '--f' is ambiguous; possibilities: '--fixed-regexp' '--file' '--files-with-matches' '--files-without-match'\n",
+            ),
+            (
+                "--e",
+                "grep: option '--e' is ambiguous; possibilities: '--extended-regexp' '--exclude' '--exclude-from' '--exclude-dir'\n",
+            ),
+        ];
+        for (opt, line) in cases {
+            let (code, out, err) = run_grep_bytes(&["grep", opt, "a"], b"a\n");
+            assert_eq!(code, 2, "{opt}");
+            assert!(out.is_empty(), "{opt}");
+            let mut expect = line.as_bytes().to_vec();
+            expect.extend_from_slice(usage_bytes());
+            assert_eq!(err, expect, "{opt} {}", err_text(&err));
+        }
+    }
+
+    #[test]
+    fn perl_regexp_reports_not_supported() {
+        let msg = b"grep: Perl matching not supported in a --disable-perl-regexp build\n";
+        for args in [
+            ["grep", "-P", "a"],
+            ["grep", "--perl-regexp", "a"],
+            ["grep", "--perl", "a"],
+            ["grep", "--p", "a"],
+        ] {
+            let (code, out, err) = run_grep_bytes(&args, b"a\n");
+            assert_eq!(code, 2, "{args:?}");
+            assert!(out.is_empty(), "{args:?}");
+            assert_eq!(err, msg, "{args:?} {}", err_text(&err));
+        }
+        let (code, out, err) = run_grep_bytes(&["grep", "--perl-regexp=x", "a"], b"a\n");
+        assert_eq!(code, 2);
+        assert!(out.is_empty());
         assert_eq!(
             err,
-            b"Usage: grep [OPTION]... PATTERNS [FILE]...\n\
+            b"grep: option '--perl-regexp' doesn't allow an argument\n\
+Usage: grep [OPTION]... PATTERNS [FILE]...\n\
 Try 'grep --help' for more information.\n"
+        );
+    }
+
+    #[test]
+    fn matcher_option_selects_syntax_and_rejects_unknown() {
+        let (code, out, err) = run_grep_bytes(&["grep", "-Xgrep", "a|b"], b"a\n");
+        assert_eq!(code, 1, "{}", err_text(&err));
+        assert!(out.is_empty());
+        assert!(err.is_empty());
+
+        let (code, out, err) = run_grep_bytes(&["grep", "-X", "egrep", "a|b"], b"a\n");
+        assert_eq!(code, 0, "{}", err_text(&err));
+        assert_eq!(out, b"a\n");
+
+        // `fgrep` is fixed strings. The awk names use alternation.
+        let (code, out, err) = run_grep_bytes(&["grep", "-X", "fgrep", "a.b"], b"axb\n");
+        assert_eq!(code, 1, "{}", err_text(&err));
+        assert!(out.is_empty());
+        let (code, out, err) = run_grep_bytes(&["grep", "-X", "awk", "a|b"], b"a\n");
+        assert_eq!(code, 0, "{}", err_text(&err));
+        assert_eq!(out, b"a\n");
+        let (code, out, err) = run_grep_bytes(&["grep", "-Xgawk", "a|b"], b"a\n");
+        assert_eq!(code, 0, "{}", err_text(&err));
+        assert_eq!(out, b"a\n");
+        let (code, out, err) = run_grep_bytes(&["grep", "-Xposixawk", "a|b"], b"a\n");
+        assert_eq!(code, 0, "{}", err_text(&err));
+        assert_eq!(out, b"a\n");
+
+        let (code, out, err) = run_grep_bytes(&["grep", "-Xfoo", "a"], b"a\n");
+        assert_eq!(code, 2);
+        assert!(out.is_empty());
+        assert_eq!(err, b"grep: invalid matcher foo\n");
+
+        let (code, out, err) = run_grep_bytes(&["grep", "-X"], b"a\n");
+        assert_eq!(code, 2);
+        assert!(out.is_empty());
+        assert_eq!(
+            err,
+            b"grep: option requires an argument -- 'X'\n\
+Usage: grep [OPTION]... PATTERNS [FILE]...\n\
+Try 'grep --help' for more information.\n"
+        );
+
+        let (code, out, err) = run_grep_bytes(&["grep", "-E", "-Xgrep", "a"], b"a\n");
+        assert_eq!(code, 2);
+        assert!(out.is_empty());
+        assert_eq!(err, b"grep: conflicting matchers specified\n");
+
+        let (code, out, err) = run_grep_bytes(&["grep", "-E", "-E", "a|b"], b"a\n");
+        assert_eq!(code, 0, "{}", err_text(&err));
+        assert_eq!(out, b"a\n");
+        let (code, out, err) = run_grep_bytes(&["grep", "-F", "-X", "fgrep", "a.b"], b"a.b\n");
+        assert_eq!(code, 0, "{}", err_text(&err));
+        assert_eq!(out, b"a.b\n");
+        let (code, out, err) = run_grep_bytes(&["grep", "-X", "awk", "-E", "a|b"], b"a\n");
+        assert_eq!(code, 2);
+        assert!(out.is_empty());
+        assert_eq!(err, b"grep: conflicting matchers specified\n");
+    }
+
+    #[test]
+    fn unknown_option_prints_usage_line() {
+        let (code, out, err) = run_grep_bytes(&["grep", "--bogus"], b"");
+        assert_eq!(code, 2);
+        assert!(out.is_empty());
+        let mut expect = b"grep: unrecognized option '--bogus'\n".to_vec();
+        expect.extend_from_slice(usage_bytes());
+        assert_eq!(err, expect);
+
+        let (code, out, err) = run_grep_bytes(&["grep", "-u"], b"");
+        assert_eq!(code, 2);
+        assert!(out.is_empty());
+        assert_eq!(err, usage_bytes());
+
+        let (code, out, err) = run_grep_bytes(&["grep", "--help=x"], b"");
+        assert_eq!(code, 2);
+        assert!(out.is_empty());
+        assert_eq!(
+            err,
+            b"grep: option '--help' doesn't allow an argument\n\
+Usage: grep [OPTION]... PATTERNS [FILE]...\n\
+Try 'grep --help' for more information.\n"
+        );
+        let (code, out, err) = run_grep_bytes(&["grep", "--version=x"], b"");
+        assert_eq!(code, 2);
+        assert!(out.is_empty());
+        assert!(err.starts_with(b"grep: option '--version' doesn't allow an argument\n"));
+        let (code, out, err) = run_grep_bytes(&["grep", "--he"], b"");
+        assert_eq!(code, 0, "{}", err_text(&err));
+        assert_eq!(out, help_text().as_bytes());
+        assert!(err.is_empty());
+    }
+
+    #[test]
+    fn trailing_newline_adds_empty_pattern() {
+        let (code, out, err) = run_grep_bytes(&["grep", "-e", "---\n"], b"abc\n");
+        assert_eq!(code, 0, "{}", err_text(&err));
+        assert!(err.is_empty());
+        assert_eq!(out, b"abc\n");
+
+        let (code, out, err) = run_grep_bytes(&["grep", "-e", "\n"], b"abc\n");
+        assert_eq!(code, 0, "{}", err_text(&err));
+        assert_eq!(out, b"abc\n");
+
+        let (code, out, err) = run_grep_bytes(&["grep", "-e", "---\n\n"], b"abc\n");
+        assert_eq!(code, 0, "{}", err_text(&err));
+        assert_eq!(out, b"abc\n");
+    }
+
+    #[test]
+    fn duplicate_file_pattern_errors_reported_once() {
+        let dir = std::env::temp_dir().join(format!(
+            "grep-rs-46-pats-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let g = dir.join("g");
+        let h = dir.join("h");
+        let i = dir.join("i");
+        std::fs::write(&g, "1[[\n").unwrap();
+        std::fs::write(&h, "1[[\n").unwrap();
+        std::fs::write(&i, "2[[\n").unwrap();
+        let gs = g.display().to_string();
+        let hs = h.display().to_string();
+        let is_ = i.display().to_string();
+        let unmatched = "Unmatched [, [^, [:, [., or [=";
+
+        let (code, out, err) = run_grep_bytes(&["grep", "-f", &gs, "-f", &hs, "in"], b"abc\n");
+        assert_eq!(code, 2);
+        assert!(out.is_empty());
+        let text = err_text(&err);
+        assert_eq!(text, format!("grep: {gs}:1: {unmatched}\n"), "{text}");
+
+        let (code, out, err) = run_grep_bytes(&["grep", "-f", &gs, "-f", &is_, "in"], b"abc\n");
+        assert_eq!(code, 2);
+        assert!(out.is_empty());
+        assert_eq!(
+            err_text(&err),
+            format!("grep: {gs}:1: {unmatched}\ngrep: {is_}:1: {unmatched}\n")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn quiet_match_exits_0_despite_earlier_error() {
+        let dir = std::env::temp_dir().join(format!(
+            "grep-rs-46-quiet-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let inn = dir.join("in");
+        std::fs::write(&inn, "abc\n").unwrap();
+        let nosuch = dir.join("nosuch");
+        let inn_s = inn.display().to_string();
+        let no_s = nosuch.display().to_string();
+
+        let (code, out, err) = run_grep_bytes(&["grep", "-q", "abc", &no_s, &inn_s], b"");
+        assert_eq!(code, 0, "{}", err_text(&err));
+        assert!(out.is_empty());
+        assert_eq!(
+            err_text(&err),
+            format!("grep: {no_s}: No such file or directory\n")
+        );
+
+        let (code, out, err) = run_grep_bytes(&["grep", "-q", "-s", "abc", &no_s, &inn_s], b"");
+        assert_eq!(code, 0);
+        assert!(out.is_empty());
+        assert!(err.is_empty(), "{}", err_text(&err));
+
+        let (code, _, err) = run_grep_bytes(&["grep", "-q", "abc", &no_s], b"");
+        assert_eq!(code, 2);
+        assert!(err_text(&err).contains("No such file"));
+
+        let (code, _, err) = run_grep_bytes(&["grep", "-q", "nope", &no_s, &inn_s], b"");
+        assert_eq!(code, 2);
+        assert!(err_text(&err).contains("No such file"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn known_result_does_not_open_operands() {
+        let (code, out, err) = run_grep_bytes(&["grep", "-m0", "y", "no-such-file"], b"");
+        assert_eq!(code, 1);
+        assert!(out.is_empty());
+        assert!(err.is_empty(), "{}", err_text(&err));
+
+        let (code, out, err) = run_grep_bytes(&["grep", "-f", "/dev/null", "no-such-file"], b"");
+        assert_eq!(code, 1);
+        assert!(out.is_empty());
+        assert!(err.is_empty(), "{}", err_text(&err));
+
+        let (code, out, err) = run_grep_bytes(&["grep", "-v", "", "no-such-file"], b"");
+        assert_eq!(code, 1);
+        assert!(out.is_empty());
+        assert!(err.is_empty(), "{}", err_text(&err));
+
+        let (code, out, err) = run_grep_bytes(&["grep", "-v", "-c", ""], b"abc\n");
+        assert_eq!(code, 1);
+        assert!(out.is_empty(), "{}", err_text(&out));
+        assert!(err.is_empty(), "{}", err_text(&err));
+
+        let (code, out, err) = run_grep_bytes(&["grep", "-L", "-m0", "y", "/dev/null"], b"");
+        assert_eq!(code, 1);
+        assert_eq!(out, b"/dev/null\n");
+        assert!(err.is_empty(), "{}", err_text(&err));
+
+        let (code, out, err) = run_grep_bytes(&["grep", "-l", "-m0", "y", "no-such-file"], b"");
+        assert_eq!(code, 1);
+        assert!(out.is_empty());
+        assert!(err.is_empty(), "{}", err_text(&err));
+
+        let (code, out, err) = run_grep_bytes(&["grep", "-v", "-x", "", "no-such-file"], b"");
+        assert_eq!(code, 2);
+        assert!(out.is_empty());
+        assert_eq!(
+            err,
+            b"grep: no-such-file: No such file or directory\n"
         );
     }
 }
