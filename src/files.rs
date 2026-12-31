@@ -1,5 +1,7 @@
+use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
 
@@ -203,8 +205,10 @@ fn visit_rec(
     {
         return;
     }
-    // `-D skip` ignores fifos, sockets, and device nodes. Stdin never reaches here.
-    if job.cfg.devices_skip && is_device(&meta) {
+    // Fifos, sockets, and device nodes, also behind a symlink. Stdin never reaches here.
+    let skip = job.cfg.devices_skip
+        || !(command_line || job.cfg.follow || job.cfg.devices_read);
+    if skip && fs::metadata(path).is_ok_and(|target| is_device(&target)) {
         return;
     }
     let raw = path.display().to_string();
@@ -418,6 +422,10 @@ fn walk_directory(
         return;
     }
     ancestors.push(id);
+    // `d//` lists `d/a`, not `d//a`.
+    let bytes = path.as_os_str().as_bytes();
+    let end = bytes.iter().rposition(|&b| b != b'/').map_or(1, |i| i + 1);
+    let path = Path::new(OsStr::from_bytes(&bytes[..end]));
     // `--exclude` matches files, not directories, matching GNU grep.
     let entries = match fs::read_dir(path) {
         Ok(rd) => rd,
@@ -582,8 +590,10 @@ fn set_devices(
     stderr: &mut dyn Write,
 ) -> Result<(), i32> {
     match raw {
-        "read" => ps.cfg.devices_skip = false,
-        "skip" => ps.cfg.devices_skip = true,
+        "read" | "skip" => {
+            ps.cfg.devices_read = raw == "read";
+            ps.cfg.devices_skip = raw == "skip";
+        }
         _ => {
             let name = ps.name;
             let _ = writeln!(stderr, "{name}: unknown devices method");
@@ -882,6 +892,20 @@ Try 'grep --help' for more information.\n"
         assert_eq!(code, 0);
         assert!(err.is_empty(), "{err:?}");
         assert_eq!(out, b"a\n");
+    }
+
+    #[test]
+    fn recursion_skips_devices_it_finds() {
+        let (dir, d, _f) = dir_with_file("rec-fifo");
+        let fifo = dir.0.join("d/fifo");
+        assert!(Command::new("mkfifo").arg(&fifo).status().unwrap().success());
+        let (code, out, err) = run(&["grep", "-r", "a", &format!("{d}//")], b"");
+        assert_eq!((code, err.as_slice()), (0, b"".as_slice()));
+        assert_eq!(out, format!("{d}/f1:a\n").into_bytes());
+        // A link to a device on the command line obeys `-D skip`, too.
+        let link = dir.0.join("link").display().to_string();
+        std::os::unix::fs::symlink(&fifo, &link).unwrap();
+        assert_eq!(run(&["grep", "-D", "skip", "a", &link], b"").0, 1);
     }
 
     #[test]

@@ -240,7 +240,7 @@ fn bit_set(bits: &mut [u64; 4], b: u8) {
     bits[(b >> 6) as usize] |= 1u64 << (b & 63);
 }
 
-fn bit_has(bits: &[u64; 4], b: u8) -> bool {
+pub(crate) fn bit_has(bits: &[u64; 4], b: u8) -> bool {
     bits[(b >> 6) as usize] & (1u64 << (b & 63)) != 0
 }
 
@@ -250,7 +250,7 @@ fn bit_or(dst: &mut [u64; 4], src: &[u64; 4]) {
     }
 }
 
-fn class_named(name: &[u8]) -> Option<[u64; 4]> {
+pub(crate) fn class_named(name: &[u8]) -> Option<[u64; 4]> {
     let mut bits = [0u64; 4];
     let fill = |bits: &mut [u64; 4], range: std::ops::RangeInclusive<u8>| {
         for c in range {

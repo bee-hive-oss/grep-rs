@@ -90,6 +90,8 @@ pub(crate) struct Cfg {
     pub(crate) whole_line: bool,
     pub(crate) recursive: bool,
     pub(crate) follow: bool,
+    /// `-D read`. The default skips devices that `-r` finds below a directory.
+    pub(crate) devices_read: bool,
     /// `Some(true)` is `-H`, `Some(false)` is `-h`, `None` is automatic.
     pub(crate) filename: Option<bool>,
     pub(crate) quiet: bool,
@@ -119,7 +121,7 @@ pub(crate) struct Cfg {
     /// `-d` / `--directories`.
     #[allow(dead_code)]
     pub(crate) directories: DirAction,
-    /// `-D skip`. The default reads devices.
+    /// `-D skip`. See `devices_read` for the default.
     #[allow(dead_code)]
     pub(crate) devices_skip: bool,
     /// `-z` / `--null-data`. Nothing reads this until `-z` is implemented.
@@ -311,6 +313,7 @@ fn parse_args(
         whole_line: false,
         recursive: false,
         follow: false,
+        devices_read: false,
         filename: None,
         quiet: false,
         no_messages: false,
