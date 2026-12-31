@@ -134,11 +134,11 @@ fn search_by_line<R: Read>(
             buf.pop();
         }
         if on_line(&mut scan, out, &mut ctx, run, &buf, raw_len)? == Step::Done {
-            let read_total = pulled + reader.buffer().len() as u64;
-            settle_stdin(name, cfg, &scan, read_total, &mut reader);
-            return finish_scan(&scan, out);
+            break;
         }
     }
+    let read_total = pulled + reader.buffer().len() as u64;
+    settle_stdin(name, cfg, &scan, read_total, &mut reader);
     finish_scan(&scan, out)
 }
 
@@ -204,11 +204,9 @@ fn search_by_buffer<R: Read>(
     }
     if !pending.is_empty() {
         let raw_len = pending.len() as u64;
-        if on_line(&mut scan, out, &mut ctx, run, &pending, raw_len)? == Step::Done {
-            settle_stdin(name, cfg, &scan, read_total, &mut reader);
-            return finish_scan(&scan, out);
-        }
+        on_line(&mut scan, out, &mut ctx, run, &pending, raw_len)?;
     }
+    settle_stdin(name, cfg, &scan, read_total, &mut reader);
     finish_scan(&scan, out)
 }
 
@@ -434,8 +432,9 @@ fn finish_scan(scan: &Scan<'_>, out: &mut SearchOut<'_>) -> io::Result<()> {
 /// that file offset. A named file has no later reader. A pipe cannot seek, so
 /// the failed seek is ignored and the bytes already read stay consumed.
 /// Trailing context is printed, then the offset returns to the end of the last
-/// selected line. `-q` keeps the read-ahead. `-l` and `-L` with `-m` read on
-/// to EOF. In-process tests do not run as `grep`, so they do not touch fd 0.
+/// selected line, also when the file ends within that context. `-q` keeps the
+/// read-ahead. `-l` and `-L` with `-m` read on to EOF. In-process tests do not
+/// run as `grep`, so they do not touch fd 0.
 fn settle_stdin<R: Read>(
     name: &OsStr,
     cfg: &Cfg,
@@ -1420,6 +1419,24 @@ Try 'grep --help' for more information.\n",
         assert_eq!(code, 0);
         assert!(err.is_empty(), "{err:?}");
         assert_eq!(out, b"a\0b\0b\0c\0d\0");
+    }
+
+    #[test]
+    fn max_count_seeks_back_when_the_file_ends_in_the_context() {
+        let dir = scratch("seekeof");
+        std::fs::write(dir.join("m"), b"a\nb\nc\n").unwrap();
+        std::fs::write(dir.join("z"), b"a\0b\0c").unwrap();
+        let lines: &[u8] = b"a\nb\nc\nb\nc\n";
+        for (script, want) in [
+            (r#"{ "$GREP" -m1 -A5 a; cat; } < m"#, lines),
+            (r#"{ "$GREP" -am1 -A5 a; cat; } < m"#, lines),
+            (r#"{ "$GREP" -zm1 -A5 a; cat; } < z"#, b"a\0b\0c\0b\0c"),
+        ] {
+            let (code, out, err) = run_sh(&dir, script);
+            assert_eq!((code, err.as_slice()), (0, &b""[..]), "{script}");
+            assert_eq!(out, want, "{script}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
