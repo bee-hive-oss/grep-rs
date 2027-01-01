@@ -82,6 +82,7 @@ GNU_SELFCHECK = { total = 128, min = 58 }
 GNU_TESTSUITE = { total = 128, min = 0 }
 
 [site]
-description = "A planned Rust port of GNU grep."
+description = "A Rust port of GNU grep."
 upstream = "GNU grep 3.12"
-status = "planned"
+status = "in-progress"
+license = "GPL-3.0-or-later"
