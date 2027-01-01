@@ -4,7 +4,7 @@
 [![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg)](LICENSE)
 [![5/128](https://img.shields.io/badge/official_suite-5%2F128-yellow)](SCOREBOARD.md)
 
-Part of [Bee Hive OSS](https://beehive-oss.pages.dev).
+Part of [Bee Hive OSS](https://beehiveoss.org).
 
 grep-rs is a faithful Rust port of GNU grep 3.12. The current official-suite score is 5/128. The full history is in [SCOREBOARD.md](SCOREBOARD.md).
 
