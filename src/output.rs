@@ -1,10 +1,12 @@
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
+use std::ffi::{OsStr, OsString};
 use std::io::{self, Write};
+use std::os::unix::ffi::OsStrExt;
 
 use crate::cli::Cfg;
 use crate::regex;
-use crate::search::match_spans;
+use crate::search::{is_garbled, match_spans};
 
 /// Digits in `INTMAX_MAX`. GNU uses this when the file size is not a regular
 /// file's `st_size` (standard input, a pipe, a device).
@@ -23,7 +25,7 @@ thread_local! {
 }
 
 struct WidthHit {
-    name: String,
+    name: OsString,
     line_numbers: bool,
     width: usize,
 }
@@ -60,7 +62,7 @@ fn decimal_digits(n: u64) -> usize {
 
 /// Regular-file size, if this name is a path GNU would take `st_size` from.
 /// `(standard input)` is the label `visit` uses, not a path.
-fn usable_file_len(name: &str) -> Option<u64> {
+fn usable_file_len(name: &OsStr) -> Option<u64> {
     if name == "(standard input)" {
         return None;
     }
@@ -75,7 +77,7 @@ fn usable_file_len(name: &str) -> Option<u64> {
 /// GNU's `offset_width`: digits of the file size, plus one when `-n` is on
 /// so a size of `10^k - 1` still pads the origin-1 line number. Unknown
 /// sizes use the width of `intmax`.
-fn offset_width(name: &str, line_numbers: bool) -> usize {
+fn offset_width(name: &OsStr, line_numbers: bool) -> usize {
     WIDTH_CACHE.with(|slot| {
         let mut slot = slot.borrow_mut();
         if let Some(hit) = slot.as_ref()
@@ -95,7 +97,7 @@ fn offset_width(name: &str, line_numbers: bool) -> usize {
             None => UNKNOWN_OFFSET_WIDTH,
         };
         *slot = Some(WidthHit {
-            name: name.to_string(),
+            name: name.to_owned(),
             line_numbers,
             width,
         });
@@ -105,7 +107,7 @@ fn offset_width(name: &str, line_numbers: bool) -> usize {
 
 pub(crate) fn write_count(
     stdout: &mut dyn Write,
-    name: &str,
+    name: &OsStr,
     show_name: bool,
     null_names: bool,
     count: u64,
@@ -119,10 +121,10 @@ pub(crate) fn write_count(
 
 pub(crate) fn write_filename(
     stdout: &mut dyn Write,
-    name: &str,
+    name: &OsStr,
     null_names: bool,
 ) -> io::Result<()> {
-    write!(stdout, "{name}")?;
+    stdout.write_all(name.as_bytes())?;
     if null_names {
         stdout.write_all(&[0])
     } else {
@@ -130,8 +132,8 @@ pub(crate) fn write_filename(
     }
 }
 
-fn write_name_prefix(stdout: &mut dyn Write, name: &str, null_names: bool) -> io::Result<()> {
-    write!(stdout, "{name}")?;
+fn write_name_prefix(stdout: &mut dyn Write, name: &OsStr, null_names: bool) -> io::Result<()> {
+    stdout.write_all(name.as_bytes())?;
     if null_names {
         stdout.write_all(&[0])
     } else {
@@ -141,7 +143,7 @@ fn write_name_prefix(stdout: &mut dyn Write, name: &str, null_names: bool) -> io
 
 #[derive(Clone, Copy)]
 pub(crate) struct LineHead<'a> {
-    pub(crate) name: &'a str,
+    pub(crate) name: &'a OsStr,
     pub(crate) show_name: bool,
     pub(crate) lineno: Option<u64>,
     pub(crate) byte_off: Option<u64>,
@@ -157,7 +159,7 @@ pub(crate) fn write_line(
 ) -> io::Result<()> {
     let sep = if head.selected { b':' } else { b'-' };
     if head.show_name {
-        write!(stdout, "{}", head.name)?;
+        stdout.write_all(head.name.as_bytes())?;
         if head.null_names {
             stdout.write_all(&[0])?;
         } else {
@@ -199,6 +201,7 @@ pub(crate) fn write_line(
     Ok(())
 }
 
+/// Returns whether some match was left out, see `is_garbled`.
 pub(crate) fn write_only_matches(
     stdout: &mut dyn Write,
     cfg: &Cfg,
@@ -206,21 +209,25 @@ pub(crate) fn write_only_matches(
     head: &LineHead<'_>,
     start: u64,
     buf: &[u8],
-) -> io::Result<()> {
+) -> io::Result<bool> {
     sync_tab(cfg);
+    let mut garbled = false;
     for (s, e) in match_spans(buf, cfg, compiled) {
+        if is_garbled(cfg, &buf[s..e]) {
+            garbled = true;
+            continue;
+        }
         let off = start + s as u64;
         write_line(
             stdout,
             &LineHead {
                 byte_off: cfg.byte_offset.then_some(off),
-                selected: true,
                 ..*head
             },
             &buf[s..e],
         )?;
     }
-    Ok(())
+    Ok(garbled)
 }
 
 pub(crate) struct Held {
@@ -232,13 +239,19 @@ pub(crate) struct Held {
 /// One file's context window. The ring keeps at most `-B` unseen lines, so a
 /// huge `-B` stays bounded by the lines actually read.
 pub(crate) struct CtxOut<'a> {
-    pub(crate) name: &'a str,
+    pub(crate) name: &'a OsStr,
     pub(crate) show_name: bool,
     pub(crate) cfg: &'a Cfg,
     pub(crate) ring: VecDeque<Held>,
     pub(crate) pending_after: u64,
-    pub(crate) emitted: bool,
-    pub(crate) last_lineno: u64,
+    /// See `Run::group_open`.
+    pub(crate) group_open: bool,
+    /// The last line printed from this file.
+    pub(crate) last_lineno: Option<u64>,
+    /// The last selected line of this file, printed or left out.
+    pub(crate) last_selected: Option<u64>,
+    /// See `is_garbled`.
+    pub(crate) garbled: bool,
 }
 
 impl CtxOut<'_> {
@@ -252,21 +265,39 @@ impl CtxOut<'_> {
         compiled: &[regex::Regex],
     ) -> io::Result<()> {
         if selected {
-            let first = self.ring.front().map(|held| held.lineno).unwrap_or(lineno);
-            if self.emitted && first > self.last_lineno.saturating_add(1) {
+            // Lines that were left out count too, although the ring may lack them.
+            let first = lineno.saturating_sub(self.cfg.before);
+            // With `-v`, GNU prints neighbors in one go, so nothing sets them apart.
+            let neighbor = self.cfg.invert && self.last_selected == Some(lineno - 1);
+            let follows = neighbor || self.last_lineno.is_some_and(|last| first <= last + 1);
+            if self.group_open && !follows {
                 self.separator(stdout)?;
             }
             while let Some(held) = self.ring.pop_front() {
                 self.emit(stdout, &held.buf, held.lineno, held.start, false, compiled)?;
             }
             self.emit(stdout, buf, lineno, start, true, compiled)?;
-            self.pending_after = self.cfg.after;
-            return Ok(());
+            self.group_open = true;
+            self.last_selected = Some(lineno);
+            if self.cfg.only_matching || !is_garbled(self.cfg, buf) {
+                self.pending_after = self.cfg.after;
+                return Ok(());
+            }
+            // The line was left out. It is still context for the next group.
+            self.pending_after = 0;
+            if self.cfg.after > 0 {
+                // GNU now goes on as if it had printed everything before line 1.
+                self.last_lineno.get_or_insert(0);
+            }
         }
         if self.pending_after > 0 {
             self.emit(stdout, buf, lineno, start, false, compiled)?;
             self.pending_after -= 1;
-            return Ok(());
+            if self.last_lineno == Some(lineno) {
+                return Ok(());
+            }
+            // Left out: that ends the group, as in GNU grep.
+            self.pending_after = 0;
         }
         if self.cfg.before > 0 {
             self.ring.push_back(Held {
@@ -301,11 +332,15 @@ impl CtxOut<'_> {
         compiled: &[regex::Regex],
     ) -> io::Result<()> {
         sync_tab(self.cfg);
-        self.emitted = true;
-        self.last_lineno = lineno;
+        if !self.cfg.only_matching && is_garbled(self.cfg, buf) {
+            self.garbled = true;
+            return Ok(());
+        }
+        self.last_lineno = Some(lineno);
         if self.cfg.only_matching {
-            if selected && !self.cfg.invert {
-                write_only_matches(
+            // With `-v` the context lines are the ones that hold matches.
+            if selected != self.cfg.invert {
+                self.garbled |= write_only_matches(
                     stdout,
                     self.cfg,
                     compiled,
@@ -314,7 +349,7 @@ impl CtxOut<'_> {
                         show_name: self.show_name,
                         lineno: self.cfg.line_number.then_some(lineno),
                         byte_off: None,
-                        selected: true,
+                        selected,
                         null_names: self.cfg.null_names,
                     },
                     start,
@@ -465,6 +500,40 @@ mod tests {
     impl Drop for Scratch {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    #[test]
+    fn groups_of_two_files_are_set_apart() {
+        let dir = Scratch::new("groups");
+        let f = dir.write("f", b"a\nb\n");
+        let g = dir.write("g", b"a\n");
+        let bin = dir.write("bin", b"a\0\n");
+        let both = |sep: &str| format!("{f}:a\n{f}-b\n{sep}{g}:a\n").into_bytes();
+        assert_eq!(run(&["grep", "-A1", "a", &f, &g], b"").1, both("--\n"));
+        assert_eq!(run(&["grep", "-C1", "--group-separator=", "a", &f, &g], b"").1, both("\n"));
+        let args = ["grep", "-A1", "--no-group-separator", "a", &f, &g];
+        assert_eq!(run(&args, b"").1, both(""));
+        // A match in a binary file counts, although it is only a message.
+        let (_, out, _) = run(&["grep", "-hA0", "a", &bin, &g], b"");
+        assert_eq!(out, b"--\na\n");
+        let (_, out, _) = run(&["grep", "-hA1", "a", "/dev/null", &g], b"");
+        assert_eq!(out, b"a\n");
+    }
+
+    #[test]
+    fn unreadable_input_still_counts_as_a_file() {
+        let dir = Scratch::new("unread");
+        let f = dir.write("d/f", b"a\n");
+        let d = dir.path.join("d").display().to_string();
+        let message = format!("grep: {d}: Is a directory\n").into_bytes();
+        for (options, out) in [
+            ("-c", format!("{d}:0\n{f}:1\n")),
+            ("-L", format!("{d}\n")),
+            ("-l", format!("{f}\n")),
+        ] {
+            let got = run(&["grep", options, "a", &d, &f], b"");
+            assert_eq!(got, (2, out.into_bytes(), message.clone()), "{options}");
         }
     }
 

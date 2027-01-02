@@ -1,6 +1,9 @@
 use std::collections::VecDeque;
+use std::ffi::OsStr;
 use std::io::{self, BufRead, BufReader, Read, Write};
+use std::os::unix::ffi::OsStrExt;
 
+use crate::chars::step;
 use crate::cli::{BinaryMode, Cfg, Run};
 use crate::output::{
     CtxOut, LineHead, write_count, write_filename, write_line, write_only_matches,
@@ -17,7 +20,7 @@ pub(crate) struct SearchOut<'a> {
 }
 
 struct Scan<'a> {
-    name: &'a str,
+    name: &'a OsStr,
     show_name: bool,
     cfg: &'a Cfg,
     compiled: &'a [regex::Regex],
@@ -28,6 +31,8 @@ struct Scan<'a> {
     /// Byte offset just after the last selected line, when `-m` is set.
     /// Trailing context is printed from the buffer and is not included.
     after_selected: Option<u64>,
+    /// A line was left out because it is not text in this locale.
+    garbled: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -37,7 +42,7 @@ enum Step {
 }
 
 pub(crate) fn search_reader<R: Read>(
-    name: &str,
+    name: &OsStr,
     show_name: bool,
     reader: R,
     cfg: &Cfg,
@@ -51,18 +56,7 @@ pub(crate) fn search_reader<R: Read>(
     // `-m0` selects nothing and does not read the file. `-L` still prints the name.
     crate::output::sync_null_data(cfg.null_data);
     if cfg.max_count == Some(0) {
-        let scan = Scan {
-            name,
-            show_name,
-            cfg,
-            compiled,
-            lineno: 0,
-            count: 0,
-            file_matched: false,
-            line_off: 0,
-            after_selected: None,
-        };
-        return finish_scan(&scan, out);
+        return finish_unread(name, show_name, cfg, out);
     }
     if cfg.null_data || cfg.binary == BinaryMode::Text {
         search_by_line(name, show_name, reader, cfg, compiled, out, run)
@@ -71,8 +65,36 @@ pub(crate) fn search_reader<R: Read>(
     }
 }
 
+/// Ends a file of which nothing was read: `-c` counts 0 and `-L` lists it.
+pub(crate) fn finish_unread(
+    name: &OsStr,
+    show_name: bool,
+    cfg: &Cfg,
+    out: &mut SearchOut<'_>,
+) -> io::Result<()> {
+    let scan = Scan {
+        name,
+        show_name,
+        cfg,
+        compiled: &[],
+        lineno: 0,
+        count: 0,
+        file_matched: false,
+        line_off: 0,
+        after_selected: None,
+        garbled: false,
+    };
+    finish_scan(&scan, out)
+}
+
+/// A read error ends the file, but `-c` and `-L` still report what was seen.
+fn finish_failed(scan: &Scan<'_>, out: &mut SearchOut<'_>, err: io::Error) -> io::Result<()> {
+    finish_scan(scan, out)?;
+    Err(err)
+}
+
 fn search_by_line<R: Read>(
-    name: &str,
+    name: &OsStr,
     show_name: bool,
     reader: R,
     cfg: &Cfg,
@@ -93,12 +115,16 @@ fn search_by_line<R: Read>(
         file_matched: false,
         line_off: 0,
         after_selected: None,
+        garbled: false,
     };
-    let mut ctx = make_ctx(name, show_name, cfg);
+    let mut ctx = make_ctx(name, show_name, cfg, run.group_open);
     let mut pulled = 0u64;
     loop {
         buf.clear();
-        let n = reader.read_until(delim, &mut buf)?;
+        let n = match reader.read_until(delim, &mut buf) {
+            Ok(n) => n,
+            Err(err) => return finish_failed(&scan, out, err),
+        };
         if n == 0 {
             break;
         }
@@ -108,16 +134,16 @@ fn search_by_line<R: Read>(
             buf.pop();
         }
         if on_line(&mut scan, out, &mut ctx, run, &buf, raw_len)? == Step::Done {
-            let read_total = pulled + reader.buffer().len() as u64;
-            settle_stdin(name, cfg, &scan, read_total, &mut reader);
-            return finish_scan(&scan, out);
+            break;
         }
     }
+    let read_total = pulled + reader.buffer().len() as u64;
+    settle_stdin(name, cfg, &scan, read_total, &mut reader);
     finish_scan(&scan, out)
 }
 
 fn search_by_buffer<R: Read>(
-    name: &str,
+    name: &OsStr,
     show_name: bool,
     mut reader: R,
     cfg: &Cfg,
@@ -138,48 +164,58 @@ fn search_by_buffer<R: Read>(
         file_matched: false,
         line_off: 0,
         after_selected: None,
+        garbled: false,
     };
-    let mut ctx = make_ctx(name, show_name, cfg);
+    let mut ctx = make_ctx(name, show_name, cfg, run.group_open);
     let mut read_total = 0u64;
     // After the first NUL, GNU's `zap_nuls` turns each NUL into a newline
     // before matching, so `^a$` hits the byte before the NUL and `-c .`
     // counts the pieces. `-a` never reaches this reader.
     let mut zapping = false;
     loop {
-        let n = reader.read(&mut chunk)?;
+        let n = match reader.read(&mut chunk) {
+            Ok(n) => n,
+            Err(err) => return finish_failed(&scan, out, err),
+        };
         if n == 0 {
             break;
         }
         read_total += n as u64;
+        // What is still pending holds no newline and no NUL. Looking at it
+        // again for every read would take minutes on one huge line.
+        let old = pending.len();
         pending.extend_from_slice(&chunk[..n]);
-        if !zapping && pending.contains(&0) {
+        if !zapping && pending[old..].contains(&0) {
             if cfg.binary == BinaryMode::WithoutMatch {
                 return finish_without_match(cfg, name, show_name, out, run, matched_before);
             }
             zapping = true;
             if !reports_without_lines(cfg) {
-                return scan_suppressed(&mut reader, &mut pending, cfg, compiled, out, run, name);
+                return scan_suppressed(&mut reader, &mut pending, read_total, &mut scan, out, run);
             }
         }
         if zapping {
-            zap_nuls(&mut pending);
+            zap_nuls(&mut pending[old..]);
         }
-        if emit_ready_lines(&mut pending, &mut scan, out, &mut ctx, run)? == Step::Done {
+        if emit_ready_lines(&mut pending, old, &mut scan, out, &mut ctx, run)? == Step::Done {
             settle_stdin(name, cfg, &scan, read_total, &mut reader);
             return finish_scan(&scan, out);
         }
     }
     if !pending.is_empty() {
         let raw_len = pending.len() as u64;
-        if on_line(&mut scan, out, &mut ctx, run, &pending, raw_len)? == Step::Done {
-            settle_stdin(name, cfg, &scan, read_total, &mut reader);
-            return finish_scan(&scan, out);
-        }
+        on_line(&mut scan, out, &mut ctx, run, &pending, raw_len)?;
     }
+    settle_stdin(name, cfg, &scan, read_total, &mut reader);
     finish_scan(&scan, out)
 }
 
-fn make_ctx<'a>(name: &'a str, show_name: bool, cfg: &'a Cfg) -> Option<CtxOut<'a>> {
+fn make_ctx<'a>(
+    name: &'a OsStr,
+    show_name: bool,
+    cfg: &'a Cfg,
+    group_open: bool,
+) -> Option<CtxOut<'a>> {
     if !(cfg.context
         && !cfg.count
         && !cfg.quiet
@@ -194,8 +230,10 @@ fn make_ctx<'a>(name: &'a str, show_name: bool, cfg: &'a Cfg) -> Option<CtxOut<'
         cfg,
         ring: VecDeque::new(),
         pending_after: 0,
-        emitted: false,
-        last_lineno: 0,
+        group_open,
+        last_lineno: None,
+        last_selected: None,
+        garbled: false,
     })
 }
 
@@ -212,8 +250,10 @@ fn zap_nuls(buf: &mut [u8]) {
     }
 }
 
-fn binary_message(out: &mut SearchOut<'_>, name: &str) {
-    let _ = writeln!(out.stderr, "{}: {name}: binary file matches", out.prog);
+fn binary_message(out: &mut SearchOut<'_>, name: &OsStr) {
+    let _ = write!(out.stderr, "{}: ", out.prog);
+    let _ = out.stderr.write_all(name.as_bytes());
+    let _ = writeln!(out.stderr, ": binary file matches");
 }
 
 fn on_line(
@@ -241,12 +281,14 @@ fn on_line(
         let show_selected = selected && budget_left;
         if show_selected {
             run.matched = true;
+            run.group_open = true;
             if limit.is_some() {
                 scan.count += 1;
                 scan.after_selected = Some(scan.line_off);
             }
         }
         ctx.observe(out.stdout, buf, lineno, start, show_selected, scan.compiled)?;
+        scan.garbled |= ctx.garbled;
         if limit.is_some_and(|n| scan.count >= n) && ctx.pending_after == 0 {
             return Ok(Step::Done);
         }
@@ -280,7 +322,7 @@ fn on_line(
     if scan.cfg.only_matching {
         // `-o -v` selects lines but prints nothing. Exit status still follows.
         if !scan.cfg.invert {
-            write_only_matches(
+            scan.garbled |= write_only_matches(
                 out.stdout,
                 scan.cfg,
                 scan.compiled,
@@ -296,6 +338,8 @@ fn on_line(
                 buf,
             )?;
         }
+    } else if is_garbled(scan.cfg, buf) {
+        scan.garbled = true;
     } else {
         write_line(
             out.stdout,
@@ -316,19 +360,23 @@ fn on_line(
     Ok(Step::Continue)
 }
 
+/// Handles every complete line. The first `old` bytes hold no newline.
 fn emit_ready_lines(
     pending: &mut Vec<u8>,
+    old: usize,
     scan: &mut Scan<'_>,
     out: &mut SearchOut<'_>,
     ctx: &mut Option<CtxOut<'_>>,
     run: &mut Run,
 ) -> io::Result<Step> {
     let mut start = 0;
-    while let Some(rel) = pending[start..].iter().position(|&b| b == b'\n') {
-        let nl = start + rel;
+    let mut from = old;
+    while let Some(rel) = pending[from..].iter().position(|&b| b == b'\n') {
+        let nl = from + rel;
         let raw_len = (nl - start + 1) as u64;
         let step = on_line(scan, out, ctx, run, &pending[start..nl], raw_len)?;
         start = nl + 1;
+        from = start;
         if step == Step::Done {
             return Ok(Step::Done);
         }
@@ -339,12 +387,24 @@ fn emit_ready_lines(
     Ok(Step::Continue)
 }
 
+/// Whether `text` must not be printed: in a UTF-8 locale a file with other
+/// bytes counts as binary, but only the lines that hold them are left out.
+pub(crate) fn is_garbled(cfg: &Cfg, text: &[u8]) -> bool {
+    cfg.utf8 && cfg.binary != BinaryMode::Text && str::from_utf8(text).is_err()
+}
+
 fn finish_scan(scan: &Scan<'_>, out: &mut SearchOut<'_>) -> io::Result<()> {
+    if scan.garbled && scan.cfg.binary == BinaryMode::Binary {
+        binary_message(out, scan.name);
+    }
     if scan.cfg.quiet {
         return Ok(());
     }
-    if scan.cfg.files_without_match && !scan.file_matched {
-        write_filename(out.stdout, scan.name, scan.cfg.null_names)?;
+    // `-L` overrides `-c`, whether or not this file is listed.
+    if scan.cfg.files_without_match {
+        if !scan.file_matched {
+            write_filename(out.stdout, scan.name, scan.cfg.null_names)?;
+        }
         return Ok(());
     }
     if scan.cfg.files_with_matches {
@@ -372,9 +432,16 @@ fn finish_scan(scan: &Scan<'_>, out: &mut SearchOut<'_>) -> io::Result<()> {
 /// that file offset. A named file has no later reader. A pipe cannot seek, so
 /// the failed seek is ignored and the bytes already read stay consumed.
 /// Trailing context is printed, then the offset returns to the end of the last
-/// selected line. `-q` keeps the read-ahead. `-l` and `-L` with `-m` read on
-/// to EOF. In-process tests do not run as `grep`, so they do not touch fd 0.
-fn settle_stdin<R: Read>(name: &str, cfg: &Cfg, scan: &Scan<'_>, read_total: u64, reader: &mut R) {
+/// selected line, also when the file ends within that context. `-q` keeps the
+/// read-ahead. `-l` and `-L` with `-m` read on to EOF. In-process tests do not
+/// run as `grep`, so they do not touch fd 0.
+fn settle_stdin<R: Read>(
+    name: &OsStr,
+    cfg: &Cfg,
+    scan: &Scan<'_>,
+    read_total: u64,
+    reader: &mut R,
+) {
     if name != "(standard input)" {
         return;
     }
@@ -415,7 +482,7 @@ fn rewind_stdin(overread: u64) {
     let Ok(back) = i64::try_from(overread) else {
         return;
     };
-    let Some(argv0) = std::env::args().next() else {
+    let Some(argv0) = std::env::args_os().next() else {
         return;
     };
     if std::path::Path::new(&argv0)
@@ -438,7 +505,7 @@ fn rewind_stdin(overread: u64) {
 /// `-I` saw a NUL. Lines already printed stay. This file adds no match.
 fn finish_without_match(
     cfg: &Cfg,
-    name: &str,
+    name: &OsStr,
     show_name: bool,
     out: &mut SearchOut<'_>,
     run: &mut Run,
@@ -459,40 +526,66 @@ fn finish_without_match(
 }
 
 /// A selected line in this buffer or after it prints the binary message once.
-/// Nothing from the buffer is written to stdout.
+/// Nothing from the buffer is written to stdout. `read_total` counts the bytes so far.
 fn scan_suppressed<R: Read>(
     reader: &mut R,
     pending: &mut Vec<u8>,
-    cfg: &Cfg,
-    compiled: &[regex::Regex],
+    mut read_total: u64,
+    scan: &mut Scan<'_>,
     out: &mut SearchOut<'_>,
     run: &mut Run,
-    name: &str,
 ) -> io::Result<()> {
     let mut chunk = vec![0u8; GOOD_READ];
+    let mut reported = false;
+    // As in `search_by_buffer`, only the bytes of the last read are new.
+    let mut old = 0;
     loop {
-        zap_nuls(pending);
+        zap_nuls(&mut pending[old..]);
         let mut i = 0;
-        while let Some(rel) = pending[i..].iter().position(|&b| b == b'\n') {
-            let nl = i + rel;
-            if line_selected(&pending[i..nl], cfg, compiled) {
-                binary_message(out, name);
+        let mut from = old;
+        while let Some(rel) = pending[from..].iter().position(|&b| b == b'\n') {
+            let nl = from + rel;
+            scan.line_off += (nl - i + 1) as u64;
+            if line_selected(&pending[i..nl], scan.cfg, scan.compiled) {
+                if !reported {
+                    binary_message(out, scan.name);
+                }
+                reported = true;
                 run.matched = true;
-                return Ok(());
+                run.group_open = true;
+                // Only `-m` needs to go on: it stops after a line that counts.
+                let Some(limit) = scan.cfg.max_count else {
+                    return Ok(());
+                };
+                scan.count += 1;
+                scan.after_selected = Some(scan.line_off);
+                if scan.count >= limit {
+                    settle_stdin(scan.name, scan.cfg, scan, read_total, reader);
+                    return Ok(());
+                }
             }
             i = nl + 1;
+            from = i;
         }
         if i > 0 {
             pending.drain(..i);
         }
         let n = reader.read(&mut chunk)?;
         if n == 0 {
-            if !pending.is_empty() && line_selected(pending, cfg, compiled) {
-                binary_message(out, name);
+            if !pending.is_empty()
+                && line_selected(pending, scan.cfg, scan.compiled)
+                && !reported
+            {
+                binary_message(out, scan.name);
                 run.matched = true;
+                run.group_open = true;
+            } else if scan.garbled && !reported {
+                binary_message(out, scan.name);
             }
             return Ok(());
         }
+        read_total += n as u64;
+        old = pending.len();
         pending.extend_from_slice(&chunk[..n]);
     }
 }
@@ -513,18 +606,19 @@ pub(crate) fn match_spans(
         }
         return Vec::new();
     }
+    let mut hits = Hits::new(line, cfg, compiled);
     if cfg.whole_word {
         let mut from = 0;
         let mut out = Vec::new();
         while from <= line.len() {
-            let Some((start, end)) = next_word(line, from, cfg, compiled) else {
+            let Some((start, end)) = hits.next_word(from) else {
                 break;
             };
             if end > start {
                 out.push((start, end));
                 from = end;
             } else {
-                from = start + 1;
+                from = step(line, start, cfg.utf8);
             }
         }
         return out;
@@ -532,44 +626,101 @@ pub(crate) fn match_spans(
     let mut from = 0;
     let mut out = Vec::new();
     while from <= line.len() {
-        let Some((start, end)) = next_span(line, from, cfg, compiled) else {
+        let Some((start, end)) = hits.next_span(from) else {
             break;
         };
         if start < from {
-            from += 1;
+            from = step(line, from, cfg.utf8);
             continue;
         }
         if end > start {
             out.push((start, end));
             from = end;
         } else {
-            from = start + 1;
+            from = step(line, start, cfg.utf8);
         }
     }
     out
 }
 
-fn next_span(
-    line: &[u8],
-    from: usize,
-    cfg: &Cfg,
-    compiled: &[regex::Regex],
-) -> Option<(usize, usize)> {
-    let mut best: Option<(usize, usize)> = None;
-    if cfg.fixed {
-        for pat in &cfg.patterns {
-            if let Some(span) = literal_from(line, pat.text.as_bytes(), cfg.ignore_case, from) {
-                best = prefer_span(best, span);
-            }
+/// The next match of each pattern, for a search that only moves forward.
+/// A pattern is searched for again once the search has passed its match, not
+/// after every match of the others: that would read a long line over and over.
+struct Hits<'a> {
+    line: &'a [u8],
+    cfg: &'a Cfg,
+    compiled: &'a [regex::Regex],
+    next: Vec<Option<(usize, usize)>>,
+}
+
+impl<'a> Hits<'a> {
+    fn new(line: &'a [u8], cfg: &'a Cfg, compiled: &'a [regex::Regex]) -> Self {
+        let patterns = if cfg.fixed {
+            cfg.patterns.len()
+        } else {
+            compiled.len()
+        };
+        let mut hits = Hits {
+            line,
+            cfg,
+            compiled,
+            next: Vec::new(),
+        };
+        hits.next = (0..patterns).map(|idx| hits.find(idx, 0)).collect();
+        hits
+    }
+
+    fn find(&self, idx: usize, from: usize) -> Option<(usize, usize)> {
+        let ignore_case = self.cfg.ignore_case;
+        if self.cfg.fixed {
+            literal_from(self.line, &self.cfg.patterns[idx].text, ignore_case, from)
+        } else {
+            regex::leftmost_longest_from(&self.compiled[idx], self.line, ignore_case, from)
         }
-    } else {
-        for re in compiled {
-            if let Some(span) = regex::leftmost_longest_from(re, line, cfg.ignore_case, from) {
-                best = prefer_span(best, span);
+    }
+
+    fn move_to(&mut self, from: usize) {
+        for idx in 0..self.next.len() {
+            if self.next[idx].is_some_and(|(start, _)| start < from) {
+                self.next[idx] = self.find(idx, from);
             }
         }
     }
-    best
+
+    fn next_span(&mut self, from: usize) -> Option<(usize, usize)> {
+        self.move_to(from);
+        self.next.iter().flatten().copied().fold(None, prefer_span)
+    }
+
+    /// Next `-w` match at or after `from`, including an empty one.
+    /// Across patterns, the leftmost start wins and then the longest end.
+    fn next_word(&mut self, from: usize) -> Option<(usize, usize)> {
+        let mut pos = from;
+        while pos <= self.line.len() {
+            self.move_to(pos);
+            let start = self.next.iter().flatten().map(|&(start, _)| start).min()?;
+            let mut best = None;
+            for idx in 0..self.next.len() {
+                let Some((_, end)) = self.next[idx].filter(|hit| hit.0 == start) else {
+                    continue;
+                };
+                let word = if self.cfg.fixed {
+                    word_bounded(self.line, start, end).then_some((start, end))
+                } else {
+                    let re = &self.compiled[idx];
+                    tighten_word(self.line, re, self.cfg.ignore_case, start, end)
+                };
+                if let Some(span) = word {
+                    best = prefer_span(best, span);
+                }
+            }
+            if best.is_some() {
+                return best;
+            }
+            pos = step(self.line, start, self.cfg.utf8);
+        }
+        None
+    }
 }
 
 fn prefer_span(best: Option<(usize, usize)>, span: (usize, usize)) -> Option<(usize, usize)> {
@@ -614,11 +765,11 @@ fn line_selected(line: &[u8], cfg: &Cfg, compiled: &[regex::Regex]) -> bool {
     let hit = if cfg.whole_line {
         covers_line(line, cfg, compiled)
     } else if cfg.whole_word {
-        next_word(line, 0, cfg, compiled).is_some()
+        Hits::new(line, cfg, compiled).next_word(0).is_some()
     } else if cfg.fixed {
         cfg.patterns
             .iter()
-            .any(|pat| literal_contains(line, pat.text.as_bytes(), cfg.ignore_case))
+            .any(|pat| literal_contains(line, &pat.text, cfg.ignore_case))
     } else {
         compiled
             .iter()
@@ -633,7 +784,7 @@ fn covers_line(line: &[u8], cfg: &Cfg, compiled: &[regex::Regex]) -> bool {
         return cfg
             .patterns
             .iter()
-            .any(|pat| literal_eq(line, pat.text.as_bytes(), cfg.ignore_case));
+            .any(|pat| literal_eq(line, &pat.text, cfg.ignore_case));
     }
     compiled
         .iter()
@@ -660,7 +811,7 @@ fn word_bounded(line: &[u8], start: usize, end: usize) -> bool {
 }
 
 /// Longest match that starts at `start` and ends strictly before `prev_end`.
-/// Empty hits do not count: GNU only shortens to a non-empty match.
+/// It may be empty: `-w ' *'` selects ` a` through the empty match at column 0.
 fn shorter_exact(
     line: &[u8],
     re: &regex::Regex,
@@ -671,12 +822,8 @@ fn shorter_exact(
     if prev_end == 0 || start >= prev_end {
         return None;
     }
-    let limit = prev_end - 1;
-    let (s, end) = regex::leftmost_longest_from(re, &line[..limit], ignore_case, start)?;
-    if s != start || end <= start {
-        return None;
-    }
-    Some(end)
+    let (s, end) = regex::leftmost_longest_within(re, line, ignore_case, start, prev_end - 1)?;
+    (s == start).then_some(end)
 }
 
 /// Longest word-bounded match that starts at `start`, beginning from the
@@ -689,7 +836,7 @@ fn tighten_word(
     mut end: usize,
 ) -> Option<(usize, usize)> {
     loop {
-        if word_bounded(line, start, end) {
+        if re.word_bounded(line, start, end) {
             return Some((start, end));
         }
         let new_end = shorter_exact(line, re, ignore_case, start, end)?;
@@ -698,116 +845,6 @@ fn tighten_word(
         }
         end = new_end;
     }
-}
-
-fn literal_at(hay: &[u8], pat: &[u8], ignore_case: bool, start: usize) -> Option<(usize, usize)> {
-    if start > hay.len() {
-        return None;
-    }
-    if pat.is_empty() {
-        return Some((start, start));
-    }
-    let end = start + pat.len();
-    if end > hay.len() {
-        return None;
-    }
-    if literal_eq(&hay[start..end], pat, ignore_case) {
-        Some((start, end))
-    } else {
-        None
-    }
-}
-
-/// Next `-w` match at or after `from`, including an empty one.
-/// Across patterns, the leftmost start wins and then the longest end.
-fn next_word(
-    line: &[u8],
-    from: usize,
-    cfg: &Cfg,
-    compiled: &[regex::Regex],
-) -> Option<(usize, usize)> {
-    if cfg.fixed {
-        next_fixed_word(line, from, cfg)
-    } else {
-        next_regex_word(line, from, cfg.ignore_case, compiled)
-    }
-}
-
-fn next_fixed_word(line: &[u8], from: usize, cfg: &Cfg) -> Option<(usize, usize)> {
-    let mut pos = from;
-    while pos <= line.len() {
-        let mut best: Option<(usize, usize)> = None;
-        let mut matched_here = false;
-        for pat in &cfg.patterns {
-            let Some((start, end)) = literal_at(line, pat.text.as_bytes(), cfg.ignore_case, pos)
-            else {
-                continue;
-            };
-            matched_here = true;
-            if word_bounded(line, start, end) {
-                best = prefer_span(best, (start, end));
-            }
-        }
-        if best.is_some() {
-            return best;
-        }
-        if matched_here {
-            pos += 1;
-            continue;
-        }
-        let mut later: Option<usize> = None;
-        for pat in &cfg.patterns {
-            if let Some((start, _)) = literal_from(line, pat.text.as_bytes(), cfg.ignore_case, pos)
-                && (later.is_none() || start < later.unwrap())
-            {
-                later = Some(start);
-            }
-        }
-        match later {
-            Some(start) if start > pos => pos = start,
-            _ => break,
-        }
-    }
-    None
-}
-
-fn next_regex_word(
-    line: &[u8],
-    from: usize,
-    ignore_case: bool,
-    compiled: &[regex::Regex],
-) -> Option<(usize, usize)> {
-    let mut pos = from;
-    while pos <= line.len() {
-        let mut best: Option<(usize, usize)> = None;
-        let mut matched_here = false;
-        let mut later: Option<usize> = None;
-        for re in compiled {
-            let Some((start, end)) = regex::leftmost_longest_from(re, line, ignore_case, pos)
-            else {
-                continue;
-            };
-            if start == pos {
-                matched_here = true;
-                if let Some(span) = tighten_word(line, re, ignore_case, start, end) {
-                    best = prefer_span(best, span);
-                }
-            } else if later.is_none() || start < later.unwrap() {
-                later = Some(start);
-            }
-        }
-        if best.is_some() {
-            return best;
-        }
-        if matched_here {
-            pos += 1;
-        } else if let Some(start) = later {
-            pos = start;
-        } else {
-            break;
-        }
-    }
-    None
 }
 
 fn literal_contains(hay: &[u8], pat: &[u8], ignore_case: bool) -> bool {
@@ -833,30 +870,10 @@ fn attached_after(arg: &str, flag: char) -> &str {
     }
 }
 
-/// `Ok(None)` means no limit: a negative value, or a magnitude that does not fit in `u64`.
+/// `Ok(None)` means no limit: a negative value.
 fn parse_max_count(raw: &str) -> Result<Option<u64>, ()> {
-    if raw.is_empty() {
-        return Err(());
-    }
-    let (neg, digits) = if let Some(rest) = raw.strip_prefix('+') {
-        (false, rest)
-    } else if let Some(rest) = raw.strip_prefix('-') {
-        (true, rest)
-    } else {
-        (false, raw)
-    };
-    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(());
-    }
-    let value = match digits.parse::<u64>() {
-        Ok(n) => n,
-        Err(_) => return Ok(None),
-    };
-    if neg && value != 0 {
-        Ok(None)
-    } else {
-        Ok(Some(value))
-    }
+    let (negative, n) = crate::cli::decimal(raw).ok_or(())?;
+    Ok((!negative || n == 0).then_some(n))
 }
 
 fn set_max_count(
@@ -887,9 +904,9 @@ pub(crate) fn parse_max_count_short(
     let raw = if rest.is_empty() {
         crate::cli::need_val(None, ps, "m", stderr)?
     } else {
-        rest.to_string()
+        rest.into()
     };
-    set_max_count(ps, &raw, stderr)
+    set_max_count(ps, &raw.to_string_lossy(), stderr)
 }
 
 pub(crate) fn parse_max_count_long(
@@ -899,7 +916,7 @@ pub(crate) fn parse_max_count_long(
     stderr: &mut dyn Write,
 ) -> Result<(), i32> {
     let raw = if let Some(v) = inline {
-        v.to_string()
+        v.into()
     } else if ps.i + 1 >= ps.args.len() {
         let name = ps.name;
         let _ = writeln!(stderr, "{name}: option '--max-count' requires an argument");
@@ -909,7 +926,7 @@ pub(crate) fn parse_max_count_long(
         ps.i += 1;
         ps.args[ps.i].clone()
     };
-    set_max_count(ps, &raw, stderr)
+    set_max_count(ps, &raw.to_string_lossy(), stderr)
 }
 
 fn enable_null_data(ps: &mut crate::cli::Parse<'_>) {
@@ -1090,12 +1107,92 @@ Try 'grep --help' for more information.\n"
         );
     }
 
+    /// Hands out one byte per read, like a slow pipe.
+    struct Drip<'a>(&'a [u8]);
+
+    impl std::io::Read for Drip<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let n = self.0.len().min(1);
+            buf[..n].copy_from_slice(&self.0[..n]);
+            self.0 = &self.0[n..];
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn lines_and_nuls_spread_over_many_reads() {
+        let drip = |args: &[&str], stdin: &[u8]| {
+            let args: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let code = crate::cli::drive(&args, &mut Drip(stdin), &mut out, &mut err);
+            (code, out, !err.is_empty())
+        };
+        let hit = |code, out: &[u8], message| (code, out.to_vec(), message);
+        assert_eq!(drip(&["grep", "-n", "b"], b"ab\ncd\n\nxb"), hit(0, b"1:ab\n4:xb\n", false));
+        assert_eq!(drip(&["grep", "b"], b"ab\nc\0b\n"), hit(0, b"ab\n", true));
+        assert_eq!(drip(&["grep", "-c", "b"], b"ab\nb\0b\0\n"), hit(0, b"3\n", false));
+        assert_eq!(drip(&["grep", "^b$"], b"a\0xx\0b\0"), hit(0, b"", true));
+        assert_eq!(drip(&["grep", "axx"], b"a\0xx\n"), hit(1, b"", false));
+    }
+
+    #[test]
+    fn word_match_may_shorten_to_empty() {
+        let (code, out, _) = run(&["grep", "-w", " *"], b" a\nb\n");
+        assert_eq!((code, out.as_slice()), (0, b" a\n".as_slice()));
+        let (code, out, _) = run(&["grep", "-w", "[^b]*"], b".b\nab\n");
+        assert_eq!((code, out.as_slice()), (0, b".b\n".as_slice()));
+        // The end of the shorter match is not the end of the line.
+        for (pattern, line) in [("aa-|aa$|aa-b", "aa-bc\n"), (",|$", "a ,b\n"), ("( |$)+", " x\n")] {
+            assert_eq!(run(&["grep", "-wE", pattern], line.as_bytes()).0, 1, "{pattern}");
+        }
+        let (code, out, _) = run(&["grep", "-ow", " *"], b" a\n");
+        assert_eq!((code, out.as_slice()), (0, b"".as_slice()));
+    }
+
+    #[test]
+    fn files_without_match_overrides_count() {
+        for args in [["grep", "-L", "-c", "a"], ["grep", "-c", "-L", "a"]] {
+            let (code, out, _) = run(&args, LINES);
+            assert_eq!((code, out.as_slice()), (0, b"".as_slice()));
+        }
+        let (code, out, _) = run(&["grep", "-cL", "z"], LINES);
+        assert_eq!((code, out.as_slice()), (1, b"(standard input)\n".as_slice()));
+    }
+
+    #[test]
+    fn inverted_only_matching_prints_matches_of_context_lines() {
+        // The selected lines have no match, their neighbours do.
+        let (code, out, _) = run(&["grep", "-nb", "-v", "-o", "-C1", "a"], LINES);
+        assert_eq!(code, 0);
+        assert_eq!(out, b"1-0-a\n3-4-a\n5-8-a\n");
+        let (code, out, _) = run(&["grep", "-v", "-o", "a"], LINES);
+        assert_eq!((code, out.as_slice()), (0, b"".as_slice()));
+    }
+
     #[test]
     fn max_count_last_option_wins() {
         let (code, out, err) = run(&["grep", "-m1", "--max-count=2", "a"], LINES);
         assert_eq!(code, 0);
         assert_eq!(out, b"a\na\n");
         assert!(err.is_empty());
+    }
+
+    #[test]
+    fn a_rare_pattern_does_not_slow_down_the_others() {
+        let line = b"ab ".repeat(30_000);
+        for option in ["-oE", "-oF", "-owE", "-owF"] {
+            let begin = std::time::Instant::now();
+            let (code, out, _) = run(&["grep", option, "-ez", "-eab"], &line);
+            assert_eq!((code, out.len()), (0, 90_000), "{option}");
+            assert!(begin.elapsed().as_secs() < 10, "{option}");
+        }
+        // Several patterns: the leftmost match first, then the longest one.
+        let args = ["grep", "-on", "-ebc", "-ea", "-eabc", "-ec"];
+        let (_, out, _) = run(&args, b"abcabxbcc\n");
+        assert_eq!(out, b"1:abc\n1:a\n1:bc\n1:c\n");
+        let args = ["grep", "-ow", "-eab", "-eabc", "-eb", "-e "];
+        let (_, out, _) = run(&args, b"abc ab b\n");
+        assert_eq!(out, b"abc\nab\nb\n");
     }
 
     const RECORDS: &[u8] = b"a\0b\nc\0d";
@@ -1266,6 +1363,19 @@ Try 'grep --help' for more information.\n",
     }
 
     #[test]
+    fn max_count_counts_lines_of_a_binary_stdin() {
+        let dir = scratch("binary");
+        std::fs::write(dir.join("m"), b"\0a\nb\na\nc\n").unwrap();
+        for (limit, rest) in [("1", &b"b\na\nc\n"[..]), ("2", b"c\n"), ("3", b"")] {
+            let script = format!(r#"{{ "$GREP" -m{limit} a >/dev/null; cat; }} < m"#);
+            let (code, out, err) = run_sh(&dir, &script);
+            assert_eq!((code, &out[..]), (0, rest), "-m{limit}");
+            assert_eq!(err, b"grep: (standard input): binary file matches\n");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn max_count_leaves_rest_when_output_is_discarded() {
         let dir = scratch("discard");
         std::fs::write(dir.join("m"), b"a\nb\nc\n").unwrap();
@@ -1309,6 +1419,24 @@ Try 'grep --help' for more information.\n",
         assert_eq!(code, 0);
         assert!(err.is_empty(), "{err:?}");
         assert_eq!(out, b"a\0b\0b\0c\0d\0");
+    }
+
+    #[test]
+    fn max_count_seeks_back_when_the_file_ends_in_the_context() {
+        let dir = scratch("seekeof");
+        std::fs::write(dir.join("m"), b"a\nb\nc\n").unwrap();
+        std::fs::write(dir.join("z"), b"a\0b\0c").unwrap();
+        let lines: &[u8] = b"a\nb\nc\nb\nc\n";
+        for (script, want) in [
+            (r#"{ "$GREP" -m1 -A5 a; cat; } < m"#, lines),
+            (r#"{ "$GREP" -am1 -A5 a; cat; } < m"#, lines),
+            (r#"{ "$GREP" -zm1 -A5 a; cat; } < z"#, b"a\0b\0c\0b\0c"),
+        ] {
+            let (code, out, err) = run_sh(&dir, script);
+            assert_eq!((code, err.as_slice()), (0, &b""[..]), "{script}");
+            assert_eq!(out, want, "{script}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

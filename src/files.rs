@@ -1,16 +1,18 @@
+use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
 
 use crate::cli::{Cfg, DirAction, Run};
 use crate::exclude::file_excluded;
 use crate::regex;
-use crate::search::{SearchOut, search_reader};
+use crate::search::{SearchOut, finish_unread, search_reader};
 
 pub(crate) fn report_io(
     name: &str,
-    path: &str,
+    path: &OsStr,
     err: &io::Error,
     no_messages: bool,
     stderr: &mut dyn Write,
@@ -22,13 +24,15 @@ pub(crate) fn report_io(
         io::ErrorKind::NotFound => "No such file or directory",
         io::ErrorKind::IsADirectory => "Is a directory",
         io::ErrorKind::PermissionDenied => "Permission denied",
-        _ => return report_io_owned(name, path, &err.to_string(), stderr),
+        _ => return report_io_owned(name, path, &os_message(err), stderr),
     };
-    let _ = writeln!(stderr, "{name}: {path}: {msg}");
+    report_io_owned(name, path, msg, stderr);
 }
 
-fn report_io_owned(name: &str, path: &str, msg: &str, stderr: &mut dyn Write) {
-    let _ = writeln!(stderr, "{name}: {path}: {msg}");
+fn report_io_owned(name: &str, path: &OsStr, msg: &str, stderr: &mut dyn Write) {
+    let _ = write!(stderr, "{name}: ");
+    let _ = stderr.write_all(path.as_bytes());
+    let _ = writeln!(stderr, ": {msg}");
 }
 
 pub(crate) struct Job<'a> {
@@ -71,7 +75,7 @@ fn stdout_file_id() -> Option<(u64, u64)> {
 
 /// True when this input must be skipped. Sets the error status and prints
 /// GNU's diagnostic unless `-s` is on.
-fn refuse_if_input_is_output(job: &mut Job<'_>, label: &str, input: &fs::Metadata) -> bool {
+fn refuse_if_input_is_output(job: &mut Job<'_>, label: &OsStr, input: &fs::Metadata) -> bool {
     if !also_output_check_applies(job.cfg) {
         return false;
     }
@@ -82,11 +86,9 @@ fn refuse_if_input_is_output(job: &mut Job<'_>, label: &str, input: &fs::Metadat
         return false;
     }
     if !job.cfg.no_messages {
-        let _ = writeln!(
-            job.stderr,
-            "{}: {label}: input file is also the output",
-            job.name
-        );
+        let _ = write!(job.stderr, "{}: ", job.name);
+        let _ = job.stderr.write_all(label.as_bytes());
+        let _ = writeln!(job.stderr, ": input file is also the output");
     }
     job.run.had_error = true;
     true
@@ -105,7 +107,7 @@ fn visit_rec(
     if path.as_os_str() == "-" {
         let label = "(standard input)";
         if let Ok(meta) = fs::metadata("/proc/self/fd/0")
-            && refuse_if_input_is_output(job, label, &meta)
+            && refuse_if_input_is_output(job, label.as_ref(), &meta)
         {
             return;
         }
@@ -113,7 +115,7 @@ fn visit_rec(
         let compiled = job.compiled;
         let name = job.name;
         let result = search_reader(
-            label,
+            label.as_ref(),
             show_name,
             &mut *job.stdin,
             cfg,
@@ -126,7 +128,7 @@ fn visit_rec(
             job.run,
         );
         if let Err(err) = result {
-            report_io(job.name, label, &err, job.cfg.no_messages, job.stderr);
+            report_io(job.name, label.as_ref(), &err, job.cfg.no_messages, job.stderr);
             job.run.had_error = true;
         }
         return;
@@ -134,8 +136,8 @@ fn visit_rec(
     let sym_meta = match fs::symlink_metadata(path) {
         Ok(meta) => meta,
         Err(err) => {
-            let shown = display_path(path);
-            report_io(job.name, &shown, &err, job.cfg.no_messages, job.stderr);
+            let shown = display_path(job.cfg, path);
+            report_io(job.name, shown, &err, job.cfg.no_messages, job.stderr);
             job.run.had_error = true;
             return;
         }
@@ -159,8 +161,8 @@ fn visit_rec(
             }
             Ok(_) => {}
             Err(err) => {
-                let shown = display_path(path);
-                report_io(job.name, &shown, &err, job.cfg.no_messages, job.stderr);
+                let shown = display_path(job.cfg, path);
+                report_io(job.name, shown, &err, job.cfg.no_messages, job.stderr);
                 job.run.had_error = true;
                 return;
             }
@@ -170,8 +172,8 @@ fn visit_rec(
         match fs::metadata(path) {
             Ok(target) => target,
             Err(err) => {
-                let shown = display_path(path);
-                report_io(job.name, &shown, &err, job.cfg.no_messages, job.stderr);
+                let shown = display_path(job.cfg, path);
+                report_io(job.name, shown, &err, job.cfg.no_messages, job.stderr);
                 job.run.had_error = true;
                 return;
             }
@@ -184,10 +186,16 @@ fn visit_rec(
             DirAction::Skip => return,
             DirAction::Read => {
                 if !job.cfg.no_messages {
-                    let shown = display_path(path);
-                    let _ = writeln!(job.stderr, "{}: {shown}: Is a directory", job.name);
+                    let shown = display_path(job.cfg, path);
+                    report_io_owned(job.name, shown, "Is a directory", job.stderr);
                 }
                 job.run.had_error = true;
+                let mut out = SearchOut {
+                    prog: job.name,
+                    stdout: &mut *job.stdout,
+                    stderr: &mut *job.stderr,
+                };
+                let _ = finish_unread(path.as_os_str(), show_name, job.cfg, &mut out);
                 return;
             }
             DirAction::Recurse => {
@@ -203,19 +211,21 @@ fn visit_rec(
     {
         return;
     }
-    // `-D skip` ignores fifos, sockets, and device nodes. Stdin never reaches here.
-    if job.cfg.devices_skip && is_device(&meta) {
+    // Fifos, sockets, and device nodes, also behind a symlink. Stdin never reaches here.
+    let skip = job.cfg.devices_skip
+        || !(command_line || job.cfg.follow || job.cfg.devices_read);
+    if skip && fs::metadata(path).is_ok_and(|target| is_device(&target)) {
         return;
     }
-    let raw = path.display().to_string();
-    if file_excluded(&raw, &job.cfg.excludes, command_line) {
+    let raw = path.as_os_str().as_bytes();
+    if file_excluded(raw, &job.cfg.excludes, command_line) {
         return;
     }
-    let shown = display_path(path);
+    let shown = display_path(job.cfg, path);
     match File::open(path) {
         Ok(file) => {
             if let Ok(meta) = file.metadata()
-                && refuse_if_input_is_output(job, &shown, &meta)
+                && refuse_if_input_is_output(job, shown, &meta)
             {
                 return;
             }
@@ -223,7 +233,7 @@ fn visit_rec(
             let compiled = job.compiled;
             let name = job.name;
             if let Err(err) = search_reader(
-                &shown,
+                shown,
                 show_name,
                 file,
                 cfg,
@@ -235,165 +245,24 @@ fn visit_rec(
                 },
                 job.run,
             ) {
-                report_io(job.name, &shown, &err, job.cfg.no_messages, job.stderr);
+                report_io(job.name, shown, &err, job.cfg.no_messages, job.stderr);
                 job.run.had_error = true;
             }
         }
         Err(err) => {
-            report_io(job.name, &shown, &err, job.cfg.no_messages, job.stderr);
+            report_io(job.name, shown, &err, job.cfg.no_messages, job.stderr);
             job.run.had_error = true;
         }
     }
 }
 
 /// The implicit recursive operand `.` is printed without a leading `./`.
-/// An explicit `.` or `./` keeps it. `parse_args` inserts `.` only when the
-/// user gave no file operand, which this process can see in its own argv.
-/// In-process tests call `drive` with a synthetic argv, so they do not omit.
-fn display_path(path: &Path) -> String {
-    let shown = path.display().to_string();
-    if omit_leading_dot_slash()
-        && let Some(rest) = shown.strip_prefix("./")
-        && !rest.is_empty()
-    {
-        return rest.to_string();
-    }
-    shown
-}
-
-fn omit_leading_dot_slash() -> bool {
-    let args: Vec<String> = std::env::args().collect();
-    let Some(argv0) = args.first() else {
-        return false;
-    };
-    if Path::new(argv0).file_name().and_then(|s| s.to_str()) != Some("grep") {
-        return false;
-    }
-    implicit_recursive_dot(&args)
-}
-
-/// True when this argv would make `parse_args` insert `.` for a recursive search.
-fn implicit_recursive_dot(args: &[String]) -> bool {
-    let mut i = 1usize;
-    let mut recursive = false;
-    let mut got_pattern = false;
-    let mut saw_file = false;
-    let mut options_done = false;
-    while i < args.len() {
-        let a = args[i].clone();
-        if !options_done && a == "--" {
-            options_done = true;
-            i += 1;
-            continue;
-        }
-        if !options_done && a.starts_with("--") {
-            scan_long(&a, args, &mut i, &mut recursive, &mut got_pattern);
-        } else if !options_done && a.starts_with('-') && a != "-" {
-            scan_short(&a, args, &mut i, &mut recursive, &mut got_pattern);
-        } else if !got_pattern {
-            got_pattern = true;
-        } else {
-            saw_file = true;
-        }
-        i += 1;
-    }
-    recursive && !saw_file
-}
-
-fn scan_long(
-    a: &str,
-    args: &[String],
-    i: &mut usize,
-    recursive: &mut bool,
-    got_pattern: &mut bool,
-) {
-    let (opt, inline) = match a.split_once('=') {
-        Some((opt, val)) => (opt, Some(val.to_string())),
-        None => (a, None),
-    };
-    let takes_value = matches!(
-        opt,
-        "--exclude-from"
-            | "--exclude"
-            | "--regexp"
-            | "--file"
-            | "--after-context"
-            | "--before-context"
-            | "--context"
-            | "--group-separator"
-            | "--binary-files"
-            | "--max-count"
-            | "--directories"
-            | "--devices"
-    );
-    let value = if takes_value {
-        if let Some(v) = inline {
-            Some(v)
-        } else if *i + 1 < args.len() {
-            *i += 1;
-            Some(args[*i].clone())
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-    match opt {
-        "--recursive" | "--dereference-recursive" => *recursive = true,
-        "--regexp" | "--file" => *got_pattern = true,
-        "--directories" => {
-            if let Some(raw) = value {
-                apply_recursive_from_directory_arg(recursive, &raw);
-            }
-        }
-        _ => {}
-    }
-}
-
-fn scan_short(
-    cluster: &str,
-    args: &[String],
-    i: &mut usize,
-    recursive: &mut bool,
-    got_pattern: &mut bool,
-) {
-    let chars: Vec<char> = cluster[1..].chars().collect();
-    let mut k = 0;
-    while k < chars.len() {
-        match chars[k] {
-            'r' | 'R' => *recursive = true,
-            'd' | 'A' | 'B' | 'C' | 'e' | 'f' | 'm' | 'D' => {
-                let rest: String = chars[k + 1..].iter().collect();
-                let raw = if rest.is_empty() {
-                    if *i + 1 < args.len() {
-                        *i += 1;
-                        args[*i].clone()
-                    } else {
-                        String::new()
-                    }
-                } else {
-                    rest
-                };
-                if chars[k] == 'd' {
-                    apply_recursive_from_directory_arg(recursive, &raw);
-                }
-                if chars[k] == 'e' || chars[k] == 'f' {
-                    *got_pattern = true;
-                }
-                return;
-            }
-            '0'..='9' => return,
-            _ => {}
-        }
-        k += 1;
-    }
-}
-
-fn apply_recursive_from_directory_arg(recursive: &mut bool, raw: &str) {
-    match directory_action(raw) {
-        Ok(DirAction::Recurse) => *recursive = true,
-        Ok(DirAction::Read | DirAction::Skip) => *recursive = false,
-        Err(_) => {}
+/// An explicit `.` or `./` keeps it.
+fn display_path<'a>(cfg: &Cfg, path: &'a Path) -> &'a OsStr {
+    let shown = path.as_os_str();
+    match shown.as_bytes().strip_prefix(b"./") {
+        Some(rest) if cfg.implicit_dot && !rest.is_empty() => OsStr::from_bytes(rest),
+        _ => shown,
     }
 }
 
@@ -408,22 +277,23 @@ fn walk_directory(
     if ancestors.contains(&id) {
         // GNU prints the warning and still exits 0 when nothing else failed.
         if !job.cfg.no_messages {
-            let shown = display_path(path);
-            let _ = writeln!(
-                job.stderr,
-                "{}: {shown}: warning: recursive directory loop",
-                job.name
-            );
+            let shown = display_path(job.cfg, path);
+            let message = "warning: recursive directory loop";
+            report_io_owned(job.name, shown, message, job.stderr);
         }
         return;
     }
     ancestors.push(id);
+    // `d//` lists `d/a`, not `d//a`.
+    let bytes = path.as_os_str().as_bytes();
+    let end = bytes.iter().rposition(|&b| b != b'/').map_or(1, |i| i + 1);
+    let path = Path::new(OsStr::from_bytes(&bytes[..end]));
     // `--exclude` matches files, not directories, matching GNU grep.
     let entries = match fs::read_dir(path) {
         Ok(rd) => rd,
         Err(err) => {
-            let shown = display_path(path);
-            report_io(job.name, &shown, &err, job.cfg.no_messages, job.stderr);
+            let shown = display_path(job.cfg, path);
+            report_io(job.name, shown, &err, job.cfg.no_messages, job.stderr);
             job.run.had_error = true;
             ancestors.pop();
             return;
@@ -434,8 +304,8 @@ fn walk_directory(
         match ent {
             Ok(ent) => names.push(ent.path()),
             Err(err) => {
-                let shown = display_path(path);
-                report_io(job.name, &shown, &err, job.cfg.no_messages, job.stderr);
+                let shown = display_path(job.cfg, path);
+                report_io(job.name, shown, &err, job.cfg.no_messages, job.stderr);
                 job.run.had_error = true;
             }
         }
@@ -454,6 +324,15 @@ fn walk_directory(
 fn is_device(meta: &fs::Metadata) -> bool {
     let kind = meta.file_type();
     kind.is_fifo() || kind.is_char_device() || kind.is_block_device() || kind.is_socket()
+}
+
+/// The system's text for an error, without Rust's ` (os error N)`.
+pub(crate) fn os_message(err: &io::Error) -> String {
+    let text = err.to_string();
+    match text.rsplit_once(" (os error ") {
+        Some((message, _)) => message.to_string(),
+        None => text,
+    }
 }
 
 fn attached_after(arg: &str, flag: char) -> &str {
@@ -539,9 +418,9 @@ pub(crate) fn parse_directories_short(
     let raw = if rest.is_empty() {
         crate::cli::need_val(None, ps, "d", stderr)?
     } else {
-        rest.to_string()
+        rest.into()
     };
-    set_directory(ps, &raw, stderr)
+    set_directory(ps, &raw.to_string_lossy(), stderr)
 }
 
 pub(crate) fn parse_directories_long(
@@ -551,7 +430,7 @@ pub(crate) fn parse_directories_long(
     stderr: &mut dyn Write,
 ) -> Result<(), i32> {
     let raw = if let Some(v) = inline {
-        v.to_string()
+        v.into()
     } else if ps.i + 1 >= ps.args.len() {
         let name = ps.name;
         let _ = writeln!(
@@ -564,7 +443,7 @@ pub(crate) fn parse_directories_long(
         ps.i += 1;
         ps.args[ps.i].clone()
     };
-    set_directory(ps, &raw, stderr)
+    set_directory(ps, &raw.to_string_lossy(), stderr)
 }
 
 fn set_devices(
@@ -573,8 +452,10 @@ fn set_devices(
     stderr: &mut dyn Write,
 ) -> Result<(), i32> {
     match raw {
-        "read" => ps.cfg.devices_skip = false,
-        "skip" => ps.cfg.devices_skip = true,
+        "read" | "skip" => {
+            ps.cfg.devices_read = raw == "read";
+            ps.cfg.devices_skip = raw == "skip";
+        }
         _ => {
             let name = ps.name;
             let _ = writeln!(stderr, "{name}: unknown devices method");
@@ -594,9 +475,9 @@ pub(crate) fn parse_devices_short(
     let raw = if rest.is_empty() {
         crate::cli::need_val(None, ps, "D", stderr)?
     } else {
-        rest.to_string()
+        rest.into()
     };
-    set_devices(ps, &raw, stderr)
+    set_devices(ps, &raw.to_string_lossy(), stderr)
 }
 
 pub(crate) fn parse_devices_long(
@@ -606,7 +487,7 @@ pub(crate) fn parse_devices_long(
     stderr: &mut dyn Write,
 ) -> Result<(), i32> {
     let raw = if let Some(v) = inline {
-        v.to_string()
+        v.into()
     } else if ps.i + 1 >= ps.args.len() {
         let name = ps.name;
         let _ = writeln!(stderr, "{name}: option '--devices' requires an argument");
@@ -616,7 +497,7 @@ pub(crate) fn parse_devices_long(
         ps.i += 1;
         ps.args[ps.i].clone()
     };
-    set_devices(ps, &raw, stderr)
+    set_devices(ps, &raw.to_string_lossy(), stderr)
 }
 
 /// `--include` is not implemented. Reject the argument exactly as written.
@@ -876,6 +757,20 @@ Try 'grep --help' for more information.\n"
     }
 
     #[test]
+    fn recursion_skips_devices_it_finds() {
+        let (dir, d, _f) = dir_with_file("rec-fifo");
+        let fifo = dir.0.join("d/fifo");
+        assert!(Command::new("mkfifo").arg(&fifo).status().unwrap().success());
+        let (code, out, err) = run(&["grep", "-r", "a", &format!("{d}//")], b"");
+        assert_eq!((code, err.as_slice()), (0, b"".as_slice()));
+        assert_eq!(out, format!("{d}/f1:a\n").into_bytes());
+        // A link to a device on the command line obeys `-D skip`, too.
+        let link = dir.0.join("link").display().to_string();
+        std::os::unix::fs::symlink(&fifo, &link).unwrap();
+        assert_eq!(run(&["grep", "-D", "skip", "a", &link], b"").0, 1);
+    }
+
+    #[test]
     fn devices_unknown_method_errors() {
         let (code, out, err) = run(&["grep", "-D", "foo", "a"], b"");
         assert_eq!(code, 2);
@@ -962,6 +857,20 @@ Try 'grep --help' for more information.\n"
         assert_eq!(code, 0);
         assert!(err.is_empty(), "{err:?}");
         assert_eq!(out, b"./a:aaa\n./sub/b:aaa\n");
+    }
+
+    #[test]
+    fn dot_slash_depends_on_the_operand_and_not_on_the_spelling() {
+        let dir = Scratch::new("rdot-spelling");
+        std::fs::write(dir.0.join("a"), "aaa\n").unwrap();
+        for args in ["-r . -e aaa", "-r . --regexp=aaa", "aaa . -r"] {
+            let args: Vec<&str> = args.split(' ').collect();
+            assert_eq!(run_at(&dir.0, &args).1, b"./a:aaa\n", "{args:?}");
+        }
+        for args in ["-2r aaa", "--recurs aaa", "-r --after 1 aaa"] {
+            let args: Vec<&str> = args.split(' ').collect();
+            assert_eq!(run_at(&dir.0, &args).1, b"a:aaa\n", "{args:?}");
+        }
     }
 
     #[test]
@@ -1092,6 +1001,32 @@ Try 'grep --help' for more information.\n"
         cmd.stdout(file);
         let out = cmd.output().expect("spawn grep");
         (out.status.code().unwrap_or(1), out.stderr)
+    }
+
+    #[test]
+    fn failed_write_is_one_error() {
+        let dir = Scratch::new("full");
+        std::fs::write(dir.0.join("f"), "a\n").unwrap();
+        for option in ["-n", "-c", "-lZ", "--help"] {
+            let full = std::fs::OpenOptions::new().write(true).open("/dev/full").unwrap();
+            let out = Command::new(built_grep())
+                .current_dir(&dir.0)
+                .args([option, "a", "f", "f"])
+                .stdout(full)
+                .output()
+                .unwrap();
+            assert_eq!(out.status.code(), Some(2), "{option}");
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(err, "grep: write error: No space left on device\n", "{option}");
+        }
+    }
+
+    #[test]
+    fn invert_without_any_pattern_selects_every_line() {
+        let (_dir, _d, f) = dir_with_file("none");
+        let (code, out, _) = run(&["grep", "-v", "-f", "/dev/null", &f], b"");
+        assert_eq!((code, out), (0, std::fs::read(&f).unwrap()));
+        assert_eq!(run(&["grep", "-f", "/dev/null", "/missing"], b"").0, 1);
     }
 
     #[test]
